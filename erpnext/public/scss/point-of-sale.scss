@@ -93,8 +93,50 @@
 
 			> .label {
 				@extend .label;
-				grid-column: span 4 / span 4;
+				grid-column: span 2 / span 2;
 				padding-bottom: var(--padding-xs);
+			}
+
+			> .item-view-toggle {
+				grid-column: span 2 / span 2;
+				justify-self: start;
+				display: flex;
+				align-items: center;
+				gap: 2px;
+				padding: 3px;
+				margin-right: var(--margin-sm);
+				border: 1px solid var(--gray-300);
+				border-radius: var(--border-radius-md);
+				background-color: var(--control-bg);
+
+				> .item-view-btn {
+					display: flex;
+					align-items: center;
+					justify-content: center;
+					width: 28px;
+					height: 24px;
+					padding: 0;
+					border: none;
+					border-radius: var(--border-radius-sm);
+					background-color: transparent;
+					color: var(--text-muted);
+					cursor: pointer;
+
+					&:hover {
+						color: var(--text-color);
+					}
+
+					&.active {
+						background-color: var(--fg-color);
+						color: var(--text-color);
+						box-shadow: var(--shadow-base);
+					}
+
+					&:focus-visible {
+						outline: 2px solid var(--primary);
+						outline-offset: 1px;
+					}
+				}
 			}
 
 			> .search-field {

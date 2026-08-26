@@ -7,6 +7,10 @@ erpnext.PointOfSale.ItemSelector = class {
 		this.events = events;
 		this.pos_profile = pos_profile;
 		this.hide_images = settings.hide_images;
+		// The POS Profile decides the initial view; the cashier can switch it at
+		// runtime and that choice is remembered per browser.
+		this.item_view = this.get_stored_item_view() || (this.hide_images ? "list" : "grid");
+		this.hide_images = this.item_view === "list";
 		this.item_display_class = this.hide_images ? "hide-item-image" : "show-item-image";
 		this.auto_add_item = settings.auto_add_item_to_cart;
 
@@ -27,6 +31,7 @@ erpnext.PointOfSale.ItemSelector = class {
 			`<section class="items-selector">
 				<div class="filter-section">
 					<div class="label">${__("All Items")}</div>
+					${this.get_item_view_toggle_html()}
 					<div class="search-field"></div>
 					<div class="item-group-field"></div>
 				</div>
@@ -38,6 +43,62 @@ erpnext.PointOfSale.ItemSelector = class {
 		this.$items_container = this.$component.find(".items-container");
 
 		this.$items_container.addClass(this.item_display_class);
+	}
+
+	get_item_view_toggle_html() {
+		const view_button = (view, label, icon) => `
+			<button type="button" class="item-view-btn ${this.item_view === view ? "active" : ""}"
+				data-view="${view}" title="${label}" aria-label="${label}"
+				aria-pressed="${this.item_view === view}">
+				${frappe.utils.icon(icon, "sm")}
+			</button>`;
+
+		return `<div class="item-view-toggle" role="group" aria-label="${__("Item view")}">
+				${view_button("grid", __("Grid view"), "grid")}
+				${view_button("list", __("List view"), "list")}
+			</div>`;
+	}
+
+	toggle_item_view(view) {
+		if (!view || view === this.item_view) return;
+
+		this.$items_container.removeClass(this.item_display_class);
+
+		this.item_view = view;
+		this.hide_images = view === "list";
+		this.item_display_class = this.hide_images ? "hide-item-image" : "show-item-image";
+
+		this.$items_container.addClass(this.item_display_class);
+		this.store_item_view(view);
+
+		this.$component.find(".item-view-btn").each((_, btn) => {
+			const is_active = btn.dataset.view === view;
+			btn.classList.toggle("active", is_active);
+			btn.setAttribute("aria-pressed", is_active);
+		});
+
+		// get_item_html() branches on hide_images, so the list has to be rebuilt
+		// for the new view rather than just restyled.
+		if (this.items && this.items.length) {
+			this.render_item_list(this.items);
+		}
+	}
+
+	get_stored_item_view() {
+		try {
+			const view = localStorage.getItem("pos_item_view");
+			return view === "grid" || view === "list" ? view : null;
+		} catch (e) {
+			return null;
+		}
+	}
+
+	store_item_view(view) {
+		try {
+			localStorage.setItem("pos_item_view", view);
+		} catch (e) {
+			// storage unavailable - the view still applies for this session
+		}
 	}
 
 	async get_parent_item_group() {
@@ -62,6 +123,7 @@ erpnext.PointOfSale.ItemSelector = class {
 
 		this.get_items({})
 			.then(({ message }) => {
+				this.items = message.items;
 				this.render_item_list(message.items);
 			})
 			.always(() => {
@@ -349,6 +411,10 @@ erpnext.PointOfSale.ItemSelector = class {
 					this.barcode_scanned = true;
 				}
 			},
+		});
+
+		this.$component.on("click", ".item-view-btn", function () {
+			me.toggle_item_view(this.dataset.view);
 		});
 
 		this.$component.on("click", ".item-wrapper", function () {

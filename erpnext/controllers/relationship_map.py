@@ -32,7 +32,7 @@ class Stage:
 	def fields(self) -> list[str]:
 		optional = [self.party, self.amount, self.currency, self.status, self.delivery_date]
 		optional.append("is_return" if self.has_returns else None)
-		return ["name", "docstatus", "company", self.date, *filter(None, optional)]
+		return ["name", "docstatus", "company", self.date, *(field for field in optional if field)]
 
 
 @dataclass(frozen=True)

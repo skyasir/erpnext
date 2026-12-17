@@ -3,6 +3,7 @@
 
 
 import json
+from unittest.mock import patch
 
 import frappe
 from frappe.utils import add_days, flt, getdate, nowdate
@@ -14,6 +15,7 @@ from erpnext.selling.doctype.customer.customer import (
 	get_customer_outstanding,
 	get_customer_overdue_amount,
 	get_overdue_billing_threshold,
+	send_emails,
 )
 from erpnext.selling.doctype.customer.mapper import (
 	make_quotation,
@@ -29,44 +31,38 @@ class TestCustomer(ERPNextTestSuite):
 		company_currency = frappe.get_cached_value("Company", company, "default_currency")
 		foreign_currency = "USD" if company_currency != "USD" else "EUR"
 
+		original_company = frappe.defaults.get_user_default("company")
 		frappe.defaults.set_user_default("company", company)
-		self.addCleanup(frappe.defaults.clear_user_default, "company")
+		try:
+			# Master data seeds a current-dated exchange rate, so make_quotation should
+			# resolve that rate instead of falling back to the default conversion rate of 1.0.
+			expected_rate = get_exchange_rate(foreign_currency, company_currency, nowdate())
 
-		# Master data seeds a current-dated exchange rate, so make_quotation should
-		# resolve that rate instead of falling back to the default conversion rate of 1.0.
-		expected_rate = get_exchange_rate(foreign_currency, company_currency, nowdate())
+			customer = frappe.get_doc(
+				{
+					"doctype": "Customer",
+					"customer_name": "_Test Customer FX Quotation",
+					"customer_type": "Company",
+					"default_currency": foreign_currency,
+				}
+			).insert()
 
-		customer = frappe.get_doc(
-			{
-				"doctype": "Customer",
-				"customer_name": "_Test Customer FX Quotation",
-				"customer_type": "Company",
-				"default_currency": foreign_currency,
-			}
-		).insert()
-		self.addCleanup(frappe.delete_doc, "Customer", customer.name, force=1)
+			quotation = make_quotation(customer.name)
 
-		quotation = make_quotation(customer.name)
+			self.assertEqual(quotation.currency, foreign_currency)
+			self.assertNotEqual(flt(quotation.conversion_rate), 1.0)
+			self.assertNotEqual(flt(quotation.conversion_rate), 0.0)
+			self.assertEqual(flt(quotation.conversion_rate), flt(expected_rate))
+		finally:
+			frappe.defaults.set_user_default("company", original_company)
 
-		self.assertEqual(quotation.currency, foreign_currency)
-		self.assertNotEqual(flt(quotation.conversion_rate), 1.0)
-		self.assertNotEqual(flt(quotation.conversion_rate), 0.0)
-		self.assertEqual(flt(quotation.conversion_rate), flt(expected_rate))
+	def test_primary_address_text_follows_primary_address(self):
+		address = frappe.db.get_value("Address", {"address_title": "_Test Billing Address Title"})
+		customer = frappe.get_doc("Customer", "_Test Customer 2")
+		customer.customer_primary_address = address
+		customer.save()
 
-	def test_get_customer_name_dedupes_with_numeric_suffix(self):
-		# When a customer name already exists, get_customer_name appends "- <max suffix + 1>". The
-		# Postgres branch extracts the suffix with regexp_replace/NULLIF/CAST (pypika's Substring cannot
-		# do regex extraction); this exercises that path on both engines.
-		base = "_Test PG Dedup Customer"
-		for nm in (base, f"{base} - 3"):
-			if not frappe.db.exists("Customer", nm):
-				frappe.get_doc(
-					{"doctype": "Customer", "customer_name": nm, "customer_type": "Individual"}
-				).insert()
-			self.addCleanup(frappe.delete_doc, "Customer", nm, force=1)
-
-		doc = frappe.get_doc({"doctype": "Customer", "customer_name": base, "customer_type": "Individual"})
-		self.assertEqual(doc.get_customer_name(), f"{base} - 4")
+		self.assertIn("Address line 1", customer.primary_address)
 
 	def test_get_customer_name_dedupe_handles_mixed_suffix(self):
 		# The suffix extractor must read the LEADING digits of the last whitespace-token, like MariaDB's
@@ -79,26 +75,39 @@ class TestCustomer(ERPNextTestSuite):
 				frappe.get_doc(
 					{"doctype": "Customer", "customer_name": nm, "customer_type": "Individual"}
 				).insert()
-			self.addCleanup(frappe.delete_doc, "Customer", nm, force=1)
 
 		doc = frappe.get_doc({"doctype": "Customer", "customer_name": base, "customer_type": "Individual"})
 		self.assertEqual(doc.get_customer_name(), f"{base} - 4")
+
+	def test_buying_price_list_cannot_be_customer_default(self):
+		customer = frappe.get_doc(
+			{
+				"doctype": "Customer",
+				"customer_name": "_Test Buying Price Customer",
+				"customer_type": "Individual",
+				"default_price_list": "Standard Buying",
+			}
+		)
+		with self.assertRaises(frappe.ValidationError):
+			customer.insert()
 
 	def test_get_customer_group_details(self):
 		doc = frappe.new_doc("Customer Group")
 		doc.customer_group_name = "_Testing Customer Group"
 		doc.payment_terms = "_Test Payment Term Template 3"
 		doc.accounts = []
-		doc.default_price_list = "Standard Buying"
+		doc.default_price_list = "Standard Selling"
 		doc.credit_limits = []
 		test_account_details = {
 			"company": "_Test Company",
-			"account": "Creditors - _TC",
+			"account": "Debtors - _TC",
+			"advance_account": "Debtors - _TC",
 		}
 		test_credit_limits = {
 			"company": "_Test Company",
 			"credit_limit": 350000,
 			"overdue_billing_threshold": 5000,
+			"bypass_credit_limit_check": 1,
 		}
 		doc.append("accounts", test_account_details)
 		doc.append("credit_limits", test_credit_limits)
@@ -115,11 +124,13 @@ class TestCustomer(ERPNextTestSuite):
 		self.assertEqual(c_doc.payment_terms, "_Test Payment Term Template 3")
 
 		self.assertEqual(c_doc.accounts[0].company, "_Test Company")
-		self.assertEqual(c_doc.accounts[0].account, "Creditors - _TC")
+		self.assertEqual(c_doc.accounts[0].account, "Debtors - _TC")
+		self.assertEqual(c_doc.accounts[0].advance_account, "Debtors - _TC")
 
 		self.assertEqual(c_doc.credit_limits[0].company, "_Test Company")
 		self.assertEqual(c_doc.credit_limits[0].credit_limit, 350000)
 		self.assertEqual(c_doc.credit_limits[0].overdue_billing_threshold, 5000)
+		self.assertEqual(c_doc.credit_limits[0].bypass_credit_limit_check, 1)
 		c_doc.delete()
 		doc.delete()
 
@@ -258,6 +269,12 @@ class TestCustomer(ERPNextTestSuite):
 		customer.mobile_no = "8989889890"
 		customer.save()
 		self.assertTrue(customer.customer_primary_contact)
+
+		# another customer's contact cannot be made primary
+		other_customer = frappe.get_doc("Customer", "_Test Customer")
+		other_customer.customer_primary_contact = customer.customer_primary_contact
+		self.assertRaises(frappe.ValidationError, other_customer.save)
+
 		frappe.delete_doc("Customer", customer.name)
 
 	def test_disabled_customer(self):
@@ -272,6 +289,56 @@ class TestCustomer(ERPNextTestSuite):
 		frappe.db.set_value("Customer", "_Test Customer", "disabled", 0)
 
 		so.save()
+
+	def test_blocked_customer(self):
+		from erpnext.selling.doctype.quotation.test_quotation import make_quotation
+		from erpnext.selling.doctype.sales_order.test_sales_order import make_sales_order
+
+		customer = frappe.get_doc("Customer", "_Test Customer")
+		customer.on_hold = 1
+		customer.release_date = add_days(nowdate(), 1)
+		customer.save()
+
+		make_quotation(do_not_save=True).save()
+
+		sales_order = make_sales_order(do_not_save=True)
+		self.assertRaisesRegex(frappe.ValidationError, "is blocked", sales_order.save)
+
+		customer.release_date = add_days(nowdate(), -1)
+		customer.save()
+		sales_order.save()
+
+	def test_customer_hold_ends_on_release_date(self):
+		from erpnext.selling.doctype.customer.customer import is_customer_blocked
+
+		frappe.db.set_value("Customer", "_Test Customer", {"on_hold": 1, "release_date": nowdate()})
+		self.assertFalse(is_customer_blocked("_Test Customer"))
+
+	def test_blocked_customer_can_make_returns(self):
+		from erpnext.accounts.doctype.sales_invoice.mapper import make_sales_return
+		from erpnext.accounts.doctype.sales_invoice.test_sales_invoice import create_sales_invoice
+
+		sales_invoice = create_sales_invoice()
+		frappe.db.set_value("Customer", sales_invoice.customer, "on_hold", 1)
+
+		make_sales_return(sales_invoice.name).submit()
+
+	def test_is_consolidated_key_does_not_skip_blocked_customer_check(self):
+		"""Only POS consolidation may skip the blocked customer check."""
+		from erpnext.accounts.doctype.sales_invoice.test_sales_invoice import create_sales_invoice
+		from erpnext.selling.doctype.sales_order.test_sales_order import make_sales_order
+
+		frappe.db.set_value("Customer", "_Test Customer", "on_hold", 1)
+
+		sales_order = make_sales_order(do_not_save=True)
+		sales_order.is_consolidated = 1
+		self.assertRaisesRegex(
+			frappe.ValidationError, "is blocked", sales_order.ensure_customer_is_not_blocked
+		)
+
+		sales_invoice = create_sales_invoice(do_not_save=True)
+		sales_invoice.is_consolidated = 1
+		self.assertRaisesRegex(frappe.ValidationError, "is blocked", sales_invoice.insert)
 
 	def test_duplicate_customer(self):
 		if not frappe.db.get_value("Customer", "_Test Customer 1"):
@@ -363,6 +430,14 @@ class TestCustomer(ERPNextTestSuite):
 		)
 
 	def test_customer_credit_limit_on_change(self):
+		new_customer = frappe.new_doc("Customer")
+		new_customer.customer_name = "_Test Duplicate Credit Limit"
+		new_customer.customer_group = "_Test Customer Group"
+		new_customer.territory = "_Test Territory"
+		new_customer.append("credit_limits", {"credit_limit": 100, "company": "_Test Company"})
+		new_customer.append("credit_limits", {"credit_limit": 1000000, "company": "_Test Company"})
+		self.assertRaises(frappe.ValidationError, new_customer.insert)
+
 		outstanding_amt = self.get_customer_outstanding_amount()
 		customer = frappe.get_doc("Customer", "_Test Customer")
 		customer.append(
@@ -510,9 +585,6 @@ class TestCustomer(ERPNextTestSuite):
 	def test_overdue_billing_threshold_falls_back_to_customer_group(self):
 		customer_group = frappe.get_cached_value("Customer", "_Test Customer", "customer_group")
 		group = frappe.get_doc("Customer Group", customer_group)
-		customer = frappe.get_doc("Customer", "_Test Customer")
-		self._restore_credit_limits_after(group)
-		self._restore_credit_limits_after(customer)
 
 		group.credit_limits = []
 		group.append("credit_limits", {"company": "_Test Company", "overdue_billing_threshold": 5000})
@@ -528,18 +600,6 @@ class TestCustomer(ERPNextTestSuite):
 		# a 0 on the customer inherits the group's limit
 		set_overdue_billing_threshold("_Test Customer", "_Test Company", 0)
 		self.assertEqual(get_overdue_billing_threshold("_Test Customer", "_Test Company"), 5000)
-
-	def _restore_credit_limits_after(self, doc):
-		original = [row.as_dict(no_default_fields=True) for row in doc.credit_limits]
-
-		def restore():
-			fresh = frappe.get_doc(doc.doctype, doc.name)
-			fresh.credit_limits = []
-			for row in original:
-				fresh.append("credit_limits", row)
-			fresh.save()
-
-		self.addCleanup(restore)
 
 	def test_overdue_threshold_row_without_credit_limit(self):
 		from erpnext.accounts.doctype.sales_invoice.test_sales_invoice import create_sales_invoice
@@ -636,6 +696,20 @@ class TestCustomer(ERPNextTestSuite):
 
 		contact.reload()
 		self.assertTrue(contact.has_link("Customer", customer.name))
+
+	def test_credit_limit_email_is_sent_to_user_email(self):
+		from frappe.core.doctype.user.test_user import test_user
+
+		with (
+			self.change_settings("Accounts Settings", {"credit_controller": "Sales Master Manager"}),
+			test_user(roles=["Sales Master Manager"], generated_id=True) as user,
+			patch("frappe.sendmail") as sendmail,
+		):
+			send_emails("_Test Customer", "_Test Company")
+
+		recipients = sendmail.call_args.kwargs["recipients"]
+		self.assertIn(user.email, recipients)
+		self.assertNotIn(user.name, recipients)
 
 
 def get_customer_dict(customer_name):

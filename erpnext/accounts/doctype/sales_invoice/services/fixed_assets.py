@@ -5,10 +5,12 @@
 
 import frappe
 from frappe import _
-from frappe.utils import flt, get_link_to_form
+from frappe.utils import flt, get_link_to_form, getdate
 
 from erpnext.assets.doctype.asset.depreciation import (
 	depreciate_asset,
+	get_asset_disposal_values,
+	get_last_depreciation_date,
 	reset_depreciation_schedule,
 	reverse_depreciation_entry_made_on_disposal,
 )
@@ -25,8 +27,17 @@ class FixedAssetService:
 		if doc.doctype != "Sales Invoice":
 			return
 
+		seen_assets = set()
 		for item in doc.get("items"):
 			if item.is_fixed_asset:
+				if not doc.is_return and item.asset:
+					if item.asset in seen_assets:
+						frappe.throw(
+							_("Row #{0}: Asset {1} is already added in another row").format(
+								item.idx, item.asset
+							)
+						)
+					seen_assets.add(item.asset)
 				self._validate_fixed_asset_item(item)
 
 	def _validate_fixed_asset_item(self, item) -> None:
@@ -45,7 +56,17 @@ class FixedAssetService:
 		if doc.update_stock:
 			frappe.throw(_("'Update Stock' cannot be checked for fixed asset sale"))
 
-		asset_status = frappe.db.get_value("Asset", item.asset, "status")
+		asset_status, asset_docstatus, asset_item, asset_company = frappe.db.get_value(
+			"Asset", item.asset, ["status", "docstatus", "item_code", "company"]
+		)
+		if asset_item != item.item_code or asset_company != doc.company:
+			frappe.throw(
+				_("Row #{0}: Asset {1} is not an asset of Item {2} in Company {3}").format(
+					item.idx, item.asset, item.item_code, doc.company
+				)
+			)
+		if asset_docstatus == 0:
+			frappe.throw(_("Row #{0}: Asset {1} must be submitted").format(item.idx, item.asset))
 		if asset_status in ("Scrapped", "Cancelled", "Capitalized"):
 			frappe.throw(
 				_("Row #{0}: Asset {1} cannot be sold, it is already {2}").format(
@@ -54,6 +75,42 @@ class FixedAssetService:
 			)
 		if asset_status == "Sold":
 			frappe.throw(_("Row #{0}: Asset {1} is already sold").format(item.idx, item.asset))
+
+		self._validate_sale_date(item)
+
+	def _validate_sale_date(self, item) -> None:
+		last_depreciation_date = get_last_depreciation_date(item.asset)
+		if last_depreciation_date and getdate(self.doc.posting_date) < last_depreciation_date:
+			frappe.throw(
+				_("Row #{0}: Asset {1} cannot be sold before its last depreciation entry dated {2}").format(
+					item.idx, item.asset, frappe.format(last_depreciation_date, "Date")
+				)
+			)
+
+	def validate_return_cancellation(self) -> None:
+		"""Cancelling a return sells the asset again on the sale date, so no depreciation may be booked after it."""
+		doc = self.doc
+		if not doc.is_return or doc.is_internal_transfer():
+			return
+
+		sale_date = getdate(self.get_disposal_date())
+		for item in doc.get("items"):
+			if not item.is_fixed_asset or not item.asset:
+				continue
+
+			last_depreciation_date = get_last_depreciation_date(item.asset)
+			if last_depreciation_date and getdate(last_depreciation_date) > sale_date:
+				frappe.throw(
+					_(
+						"Row #{0}: Asset {1} has a depreciation entry dated {2}, after its sale date {3}. Cancel the depreciation entries made after the sale before you cancel this return."
+					).format(
+						item.idx,
+						get_link_to_form("Asset", item.asset),
+						frappe.format(last_depreciation_date, "Date"),
+						frappe.format(sale_date, "Date"),
+					),
+					title=_("Depreciation After Sale"),
+				)
 
 	def set_income_account_for_fixed_assets(self) -> None:
 		for item in self.doc.items:
@@ -70,6 +127,22 @@ class FixedAssetService:
 			self._restore_asset()
 
 		self._update_asset()
+
+	def set_asset_disposal_values(self) -> None:
+		"""Store the asset values the sale or return entries are built from, so a repost reproduces them."""
+		if self.doc.is_internal_transfer():
+			return
+
+		for item in self.doc.get("items"):
+			if item.is_fixed_asset and item.asset:
+				asset = frappe.get_doc("Asset", item.asset)
+				values = get_asset_disposal_values(asset, item.finance_book)
+				item.db_set(
+					{
+						"asset_value_after_depreciation": values["value_after_depreciation"],
+						"asset_gross_value": values["gross_asset_value"],
+					}
+				)
 
 	def split_asset_based_on_sale_qty(self) -> None:
 		asset_qty_map = self._get_asset_qty()
@@ -124,7 +197,7 @@ class FixedAssetService:
 				note = _("Asset sold") if not doc.is_return else _("Return invoice of asset cancelled")
 				asset_status = "Sold"
 
-			frappe.db.set_value("Asset", d.asset, "disposal_date", disposal_date)
+			asset.db_set("disposal_date", disposal_date)
 			add_asset_activity(asset.name, note)
 			asset.set_status(asset_status)
 

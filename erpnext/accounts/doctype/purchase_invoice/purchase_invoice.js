@@ -3,8 +3,6 @@
 
 frappe.provide("erpnext.accounts");
 
-cur_frm.cscript.tax_table = "Purchase Taxes and Charges";
-
 erpnext.accounts.payment_triggers.setup("Purchase Invoice");
 erpnext.accounts.taxes.setup_tax_filters("Purchase Taxes and Charges");
 erpnext.accounts.taxes.setup_tax_validations("Purchase Invoice");
@@ -15,6 +13,8 @@ erpnext.accounts.PurchaseInvoice = class PurchaseInvoice extends erpnext.buying.
 		this.setup_accounting_dimension_triggers();
 		this.setup_posting_date_time_check();
 		super.setup(doc);
+		this.frm.make_methods = { "Payment Entry": () => this.make_payment_entry() };
+		this.frm.can_make_methods = { "Payment Entry": () => this.can_record_payment() };
 
 		// formatter for purchase invoice item
 		if (this.frm.doc.update_stock) {
@@ -23,7 +23,8 @@ erpnext.accounts.PurchaseInvoice = class PurchaseInvoice extends erpnext.buying.
 			});
 		}
 
-		this.frm.set_query("unrealized_profit_loss_account", function () {
+		// setup runs once per form, the query reads the company of the invoice open now
+		this.frm.set_query("unrealized_profit_loss_account", function (doc) {
 			return {
 				filters: {
 					company: doc.company,
@@ -33,7 +34,7 @@ erpnext.accounts.PurchaseInvoice = class PurchaseInvoice extends erpnext.buying.
 			};
 		});
 
-		this.frm.set_query("expense_account", "items", function () {
+		this.frm.set_query("expense_account", "items", function (doc) {
 			return {
 				query: "erpnext.controllers.queries.get_expense_account",
 				filters: {
@@ -42,6 +43,23 @@ erpnext.accounts.PurchaseInvoice = class PurchaseInvoice extends erpnext.buying.
 				},
 			};
 		});
+	}
+
+	can_record_payment() {
+		const doc = this.frm.doc;
+		return (
+			doc.docstatus == 1 &&
+			doc.outstanding_amount != 0 &&
+			!doc.on_hold &&
+			frappe.model.can_create("Payment Entry")
+		);
+	}
+
+	add_record_payment_button() {
+		if (!this.can_record_payment()) return;
+		const label = this.frm.doc.outstanding_amount < 0 ? __("Record Refund") : __("Record Payment");
+		this.frm.add_custom_button(label, () => this.make_payment_entry());
+		this.frm.change_custom_button_type(label, null, "primary");
 	}
 
 	onload() {
@@ -78,17 +96,24 @@ erpnext.accounts.PurchaseInvoice = class PurchaseInvoice extends erpnext.buying.
 		const me = this;
 		super.refresh();
 
-		hide_fields(this.frm.doc);
+		hide_fields(this.frm);
 		// Show / Hide button
 		this.show_general_ledger();
 		erpnext.accounts.ledger_preview.show_accounting_ledger_preview(this.frm);
+		erpnext.accounts.show_payment_ledger(this.frm);
+		erpnext.accounts.ledger_preview.show_payment_ledger_preview(this.frm);
 
 		if (doc.update_stock == 1) {
 			this.show_stock_ledger();
 			erpnext.accounts.ledger_preview.show_stock_ledger_preview(this.frm);
 		}
 
-		if (!doc.is_return && doc.docstatus == 1 && doc.outstanding_amount != 0) {
+		if (
+			!doc.is_return &&
+			doc.docstatus == 1 &&
+			doc.outstanding_amount != 0 &&
+			this.frm.has_perm("write")
+		) {
 			if (doc.on_hold) {
 				this.frm.add_custom_button(
 					__("Change Release Date"),
@@ -115,17 +140,7 @@ erpnext.accounts.PurchaseInvoice = class PurchaseInvoice extends erpnext.buying.
 			}
 		}
 
-		if (
-			doc.docstatus == 1 &&
-			doc.outstanding_amount != 0 &&
-			!doc.on_hold &&
-			frappe.model.can_create("Payment Entry")
-		) {
-			this.frm.add_custom_button(__("Payment"), () => this.make_payment_entry(), __("Create"));
-			this.frm.page.set_inner_btn_group_as_primary(__("Create"));
-		}
-
-		if (!doc.is_return && doc.docstatus == 1) {
+		if (!doc.is_return && doc.docstatus == 1 && frappe.model.can_create("Purchase Invoice")) {
 			if (doc.outstanding_amount >= 0 || Math.abs(flt(doc.outstanding_amount)) < flt(doc.grand_total)) {
 				this.frm.add_custom_button(
 					__("Return / Debit Note"),
@@ -218,7 +233,11 @@ erpnext.accounts.PurchaseInvoice = class PurchaseInvoice extends erpnext.buying.
 		}
 		this.frm.toggle_reqd("supplier_warehouse", this.frm.doc.is_subcontracted);
 
-		if (doc.docstatus == 1 && !doc.inter_company_invoice_reference) {
+		if (
+			doc.docstatus == 1 &&
+			!doc.inter_company_invoice_reference &&
+			frappe.model.can_create("Sales Invoice")
+		) {
 			frappe.model.with_doc("Supplier", me.frm.doc.supplier, function () {
 				var supplier = frappe.model.get_doc("Supplier", me.frm.doc.supplier);
 				var internal = supplier.is_internal_supplier;
@@ -235,7 +254,9 @@ erpnext.accounts.PurchaseInvoice = class PurchaseInvoice extends erpnext.buying.
 			});
 		}
 
-		erpnext.accounts.unreconcile_payment.add_unreconcile_btn(me.frm);
+		Promise.resolve(erpnext.accounts.unreconcile_payment.add_unreconcile_btn(me.frm)).then(() =>
+			this.add_record_payment_button()
+		);
 	}
 
 	unblock_invoice() {
@@ -290,8 +311,7 @@ erpnext.accounts.PurchaseInvoice = class PurchaseInvoice extends erpnext.buying.
 			fields: fields,
 		});
 
-		this.dialog.set_primary_action(__("Save"), function () {
-			const dialog_data = me.dialog.get_values();
+		this.dialog.set_primary_action(__("Save"), function (dialog_data) {
 			me.frm.call(
 				"block_invoice",
 				{
@@ -327,8 +347,8 @@ erpnext.accounts.PurchaseInvoice = class PurchaseInvoice extends erpnext.buying.
 			fields: fields,
 		});
 
-		this.dialog.set_primary_action(__("Save"), function () {
-			me.dialog_data = me.dialog.get_values();
+		this.dialog.set_primary_action(__("Save"), function (values) {
+			me.dialog_data = values;
 			if (me.can_change_release_date(me.dialog_data.release_date)) {
 				me.dialog_data.name = me.frm.doc.name;
 				me.set_release_date(me.dialog_data);
@@ -393,19 +413,11 @@ erpnext.accounts.PurchaseInvoice = class PurchaseInvoice extends erpnext.buying.
 	credit_to() {
 		var me = this;
 		if (this.frm.doc.credit_to) {
-			me.frm.call({
-				method: "frappe.client.get_value",
-				args: {
-					doctype: "Account",
-					fieldname: "account_currency",
-					filters: { name: me.frm.doc.credit_to },
-				},
-				callback: function (r, rt) {
-					if (r.message) {
-						me.frm.set_value("party_account_currency", r.message.account_currency);
-						me.set_dynamic_labels();
-					}
-				},
+			frappe.db.get_value("Account", me.frm.doc.credit_to, "account_currency").then((r) => {
+				if (r.message.account_currency) {
+					me.frm.set_value("party_account_currency", r.message.account_currency);
+					me.set_dynamic_labels();
+				}
 			});
 		}
 	}
@@ -418,7 +430,7 @@ erpnext.accounts.PurchaseInvoice = class PurchaseInvoice extends erpnext.buying.
 	}
 
 	is_paid() {
-		hide_fields(this.frm.doc);
+		hide_fields(this.frm);
 		if (cint(this.frm.doc.is_paid)) {
 			this.frm.set_value("allocate_advances_automatically", 0);
 			this.frm.set_value("payment_terms_template", "");
@@ -478,101 +490,51 @@ erpnext.accounts.PurchaseInvoice = class PurchaseInvoice extends erpnext.buying.
 	}
 };
 
-cur_frm.script_manager.make(erpnext.accounts.PurchaseInvoice);
+frappe.ui.form.set_controller("Purchase Invoice", erpnext.accounts.PurchaseInvoice);
 
 // Hide Fields
 // ------------
-function hide_fields(doc) {
-	var parent_fields = ["due_date", "is_opening", "advances_section", "from_date", "to_date"];
+function hide_fields(frm) {
+	const doc = frm.doc;
+	const parent_fields = ["due_date", "is_opening", "advances_section", "from_date", "to_date"];
 
 	if (cint(doc.is_paid) == 1) {
-		hide_field(parent_fields);
+		frm.toggle_display(parent_fields, false);
 	} else {
-		for (var i in parent_fields) {
-			var docfield = frappe.meta.docfield_map[doc.doctype][parent_fields[i]];
-			if (!docfield.hidden) unhide_field(parent_fields[i]);
+		for (const fieldname of parent_fields) {
+			const docfield = frappe.meta.docfield_map[doc.doctype][fieldname];
+			if (!docfield.hidden) frm.toggle_display(fieldname, true);
 		}
 	}
 
-	var item_fields_stock = ["warehouse_section", "received_qty", "rejected_qty"];
+	const item_fields_stock = ["warehouse_section", "received_qty", "rejected_qty"];
 
-	if (cur_frm.fields_dict["items"]) {
-		cur_frm.fields_dict["items"].grid.set_column_disp(
-			item_fields_stock,
-			cint(doc.update_stock) == 1 || cint(doc.is_return) == 1 ? true : false
-		);
+	if (frm.fields_dict["items"]) {
+		frm.fields_dict["items"].grid.set_column_disp(item_fields_stock, cint(doc.update_stock) == 1);
 	}
 
-	cur_frm.refresh_fields();
+	frm.refresh_fields();
 }
 
-cur_frm.fields_dict.cash_bank_account.get_query = function (doc) {
-	return {
-		filters: [
-			["Account", "account_type", "in", ["Cash", "Bank"]],
-			["Account", "is_group", "=", 0],
-			["Account", "company", "=", doc.company],
-			["Account", "report_type", "=", "Balance Sheet"],
-		],
-	};
-};
-
-cur_frm.fields_dict["items"].grid.get_field("item_code").get_query = function (doc, cdt, cdn) {
-	return {
-		query: "erpnext.controllers.queries.item_query",
-		filters: { is_purchase_item: 1 },
-	};
-};
-
-cur_frm.fields_dict["credit_to"].get_query = function (doc) {
-	// filter on Account
-	return {
-		filters: {
-			account_type: "Payable",
-			is_group: 0,
-			company: doc.company,
-		},
-	};
-};
-
-// Get Print Heading
-cur_frm.fields_dict["select_print_heading"].get_query = function (doc, cdt, cdn) {
-	return {
-		filters: [["Print Heading", "docstatus", "!=", 2]],
-	};
-};
-
-cur_frm.set_query("wip_composite_asset", "items", function () {
-	return {
-		filters: { asset_type: "Composite Asset", docstatus: 0 },
-	};
-});
-
-cur_frm.cscript.expense_account = function (doc, cdt, cdn) {
-	var d = locals[cdt][cdn];
-	if (d.idx == 1 && d.expense_account) {
-		var cl = doc.items || [];
-		for (var i = 0; i < cl.length; i++) {
-			if (!cl[i].expense_account) cl[i].expense_account = d.expense_account;
+frappe.ui.form.on("Purchase Invoice Item", {
+	expense_account: function (frm, cdt, cdn) {
+		let d = locals[cdt][cdn];
+		if (d.idx == 1 && d.expense_account) {
+			for (const item of frm.doc.items || []) {
+				if (!item.expense_account) item.expense_account = d.expense_account;
+			}
 		}
-	}
-	refresh_field("items");
-};
-
-cur_frm.fields_dict["items"].grid.get_field("cost_center").get_query = function (doc) {
-	return {
-		filters: {
-			company: doc.company,
-			is_group: 0,
-		},
-	};
-};
+		frm.refresh_field("items");
+	},
+});
 
 frappe.ui.form.on("Purchase Invoice", {
 	setup: function (frm) {
+		frm.cscript.tax_table = "Purchase Taxes and Charges";
+		frm.events.set_queries(frm);
+
 		frm.custom_make_buttons = {
 			"Purchase Invoice": "Return / Debit Note",
-			"Payment Entry": "Payment",
 		};
 
 		if (frm.doc.update_stock) {
@@ -629,6 +591,50 @@ frappe.ui.form.on("Purchase Invoice", {
 		};
 	},
 
+	set_queries: function (frm) {
+		frm.set_query("cash_bank_account", function (doc) {
+			return {
+				filters: [
+					["Account", "account_type", "in", ["Cash", "Bank"]],
+					["Account", "is_group", "=", 0],
+					["Account", "company", "=", doc.company],
+					["Account", "report_type", "=", "Balance Sheet"],
+				],
+			};
+		});
+
+		frm.set_query("credit_to", function (doc) {
+			return {
+				filters: {
+					account_type: "Payable",
+					is_group: 0,
+					company: doc.company,
+				},
+			};
+		});
+
+		frm.set_query("select_print_heading", function () {
+			return {
+				filters: [["Print Heading", "docstatus", "!=", 2]],
+			};
+		});
+
+		frm.set_query("wip_composite_asset", "items", function () {
+			return {
+				filters: { asset_type: "Composite Asset", docstatus: 0 },
+			};
+		});
+
+		frm.set_query("cost_center", "items", function (doc) {
+			return {
+				filters: {
+					company: doc.company,
+					is_group: 0,
+				},
+			};
+		});
+	},
+
 	refresh: function (frm) {
 		frm.events.add_custom_buttons(frm);
 	},
@@ -640,7 +646,12 @@ frappe.ui.form.on("Purchase Invoice", {
 	},
 
 	add_custom_buttons: function (frm) {
-		if (frm.doc.docstatus == 1 && frm.doc.per_received < 100 && frm.doc.update_stock == 0) {
+		if (
+			frm.doc.docstatus == 1 &&
+			frm.doc.per_received < 100 &&
+			frm.doc.update_stock == 0 &&
+			frappe.model.can_create("Purchase Receipt")
+		) {
 			frm.add_custom_button(
 				__("Purchase Receipt"),
 				() => {
@@ -664,7 +675,11 @@ frappe.ui.form.on("Purchase Invoice", {
 			);
 		}
 
-		if (frm.doc.docstatus === 1 && frm.doc.update_stock) {
+		if (
+			frm.doc.docstatus === 1 &&
+			frm.doc.update_stock &&
+			frappe.model.can_create("Landed Cost Voucher")
+		) {
 			frm.add_custom_button(
 				__("Landed Cost Voucher"),
 				() => {
@@ -678,6 +693,7 @@ frappe.ui.form.on("Purchase Invoice", {
 	make_lcv(frm) {
 		frappe.call({
 			method: "erpnext.stock.doctype.purchase_receipt.purchase_receipt.make_lcv",
+			type: "GET",
 			args: {
 				doctype: frm.doc.doctype,
 				docname: frm.doc.name,
@@ -712,7 +728,7 @@ frappe.ui.form.on("Purchase Invoice", {
 	},
 
 	update_stock: function (frm) {
-		hide_fields(frm.doc);
+		hide_fields(frm);
 		frm.fields_dict.items.grid.toggle_reqd("item_code", frm.doc.update_stock ? true : false);
 	},
 
@@ -731,6 +747,7 @@ frappe.ui.form.on("Purchase Invoice", {
 		if (frm.doc.company) {
 			frappe.call({
 				method: "erpnext.accounts.party.get_party_account",
+				type: "GET",
 				args: {
 					party_type: "Supplier",
 					party: frm.doc.supplier,

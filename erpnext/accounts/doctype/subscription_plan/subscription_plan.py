@@ -27,7 +27,6 @@ class SubscriptionPlan(Document):
 		cost_center: DF.Link | None
 		currency: DF.Link
 		item: DF.Link
-		payment_gateway: DF.Link | None
 		plan_name: DF.Data
 		price_determination: DF.Literal["", "Fixed Rate", "Based On Price List", "Monthly Rate"]
 		price_list: DF.Link | None
@@ -53,6 +52,7 @@ def get_plan_rate(
 	party: str | None = None,
 ):
 	plan = frappe.get_doc("Subscription Plan", plan)
+	plan.check_permission("read")
 	if plan.price_determination == "Fixed Rate":
 		return plan.cost * prorate_factor
 

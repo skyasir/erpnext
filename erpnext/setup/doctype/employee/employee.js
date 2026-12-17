@@ -2,6 +2,14 @@
 // License: GNU General Public License v3. See license.txt
 
 frappe.provide("erpnext.setup");
+
+// Preferred Contact Email option → the field its email is taken from
+const PREFERRED_EMAIL_FIELDS = {
+	"Company Email": "company_email",
+	"Personal Email": "personal_email",
+	"User Email": "user_id",
+};
+
 erpnext.setup.EmployeeController = class EmployeeController extends frappe.ui.form.Controller {
 	setup() {
 		this.frm.fields_dict.user_id.get_query = function (doc, cdt, cdn) {
@@ -22,7 +30,7 @@ erpnext.setup.EmployeeController = class EmployeeController extends frappe.ui.fo
 	}
 
 	refresh() {
-		erpnext.toggle_naming_series();
+		erpnext.toggle_naming_series(this.frm);
 	}
 };
 
@@ -98,6 +106,10 @@ frappe.ui.form.on("Employee", {
 		frm.trigger("add_anniversary_indicator");
 	},
 
+	company: function (frm) {
+		frm.set_value("salary_currency", erpnext.get_currency(frm.doc.company));
+	},
+
 	create_user_automatically: function (frm) {
 		if (frm.doc.create_user_automatically) {
 			frm.set_value("user_id", "");
@@ -138,7 +150,7 @@ frappe.ui.form.on("Employee", {
 		if (!$indicator_section.length) {
 			$indicator_section = $(`
 				<div class="sidebar-section anniversary-indicator-section border-bottom">
-					<div class="anniversary-content d-flex flex-column" style="gap: 0.5rem;"></div>
+					<div class="anniversary-content flex flex-column" style="gap: 0.5rem;"></div>
 				</div>
 			`).insertAfter($sidebar.find(".sidebar-meta-details"));
 		}
@@ -206,24 +218,28 @@ frappe.ui.form.on("Employee", {
 	},
 
 	update_contact: function (frm) {
-		var prefered_email_fieldname = frappe.model.scrub(frm.doc.prefered_contact_email) || "user_id";
-		frm.set_value("prefered_email", frm.fields_dict[prefered_email_fieldname].value);
-	},
+		const prefered_email_fieldname = PREFERRED_EMAIL_FIELDS[frm.doc.prefered_contact_email];
 
-	status: function (frm) {
-		return frm.call({
-			method: "deactivate_sales_person",
-			args: {
-				employee: frm.doc.employee,
-				status: frm.doc.status,
-			},
+		if (prefered_email_fieldname !== "user_id") {
+			frm.set_value("prefered_email", frm.doc[prefered_email_fieldname] || "");
+			return;
+		}
+
+		const user = frm.doc.user_id;
+		if (!user) {
+			frm.set_value("prefered_email", "");
+			return;
+		}
+
+		frappe.db.get_list("User", { filters: { name: user }, fields: ["email"], limit: 1 }).then((users) => {
+			if (frm.doc.user_id === user) {
+				frm.set_value("prefered_email", users[0]?.email || "");
+			}
 		});
 	},
 });
 
-cur_frm.cscript = new erpnext.setup.EmployeeController({
-	frm: cur_frm,
-});
+frappe.ui.form.set_controller("Employee", erpnext.setup.EmployeeController);
 
 frappe.tour["Employee"] = [
 	{
@@ -254,7 +270,7 @@ frappe.tour["Employee"] = [
 	},
 	{
 		fieldname: "reports_to",
-		title: "Reports To",
+		title: __("Reports To"),
 		description: __(
 			"Here, you can select a senior of this Employee. Based on this, Organization Chart will be populated."
 		),

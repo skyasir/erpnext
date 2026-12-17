@@ -4,11 +4,15 @@
 
 import frappe
 from frappe import _, msgprint
-from frappe.query_builder.functions import Count, Date
-from frappe.utils import date_diff, flt
+from frappe.query_builder.functions import Count, Date, Min
+from frappe.utils import date_diff, flt, parse_addr, split_emails
+
+from erpnext.accounts.report.utils import validate_date_range
 
 
 def execute(filters=None):
+	validate_date_range(filters)
+
 	if not filters:
 		filters = {}
 
@@ -75,68 +79,96 @@ def get_columns():
 
 
 def get_communication_details(filters):
-	communication_count = None
 	communication_list = []
-	opportunities = frappe.db.get_values(
+	converted_leads = set()
+	opportunities = get_lead_opportunities()
+	invoice_dates = get_first_invoice_dates(opportunities, filters)
+	for opportunity in opportunities:
+		if opportunity.party_name in converted_leads or opportunity.contact_email is None:
+			continue
+		invoice_date = invoice_dates.get(opportunity.contact_email.lower())
+		if not invoice_date:
+			continue
+		row = get_conversion_details(opportunity, invoice_date)
+		if row:
+			converted_leads.add(opportunity.party_name)
+			communication_list.append(row)
+	return communication_list
+
+
+def get_lead_opportunities() -> list[dict]:
+	return frappe.get_list(
 		"Opportunity",
-		{"opportunity_from": "Lead"},
-		["name", "customer_name", "contact_email"],
-		as_dict=1,
+		filters={"opportunity_from": "Lead"},
+		fields=["party_name", "customer_name", "contact_email"],
+		order_by="creation",
 	)
 
+
+def get_first_invoice_dates(opportunities: list[dict], filters: dict) -> dict:
+	"""First submitted invoice date in the period, by lowercased contact email."""
+	emails = {d.contact_email for d in opportunities if d.contact_email is not None}
+	if not emails:
+		return {}
+
 	si = frappe.qb.DocType("Sales Invoice")
+	invoices = (
+		frappe.qb.from_(si)
+		.select(si.contact_email, Min(si.posting_date))
+		.where(
+			si.contact_email.isin(list(emails))
+			& si.posting_date.between(filters.from_date, filters.to_date)
+			& (si.docstatus == 1)
+		)
+		.groupby(si.contact_email)
+		.run()
+	)
+
+	invoice_dates = {}
+	for email, posting_date in invoices:
+		key = email.lower()
+		invoice_dates[key] = min(invoice_dates.get(key, posting_date), posting_date)
+	return invoice_dates
+
+
+def get_conversion_details(d: dict, invoice_date) -> dict | None:
 	comm = frappe.qb.DocType("Communication")
 
-	for d in opportunities:
-		invoice = (
-			frappe.qb.from_(si)
-			.select(Date(si.creation))
-			.where(
-				(si.contact_email == d.contact_email)
-				& Date(si.creation).between(filters.from_date, filters.to_date)
-				& (si.docstatus != 2)
-			)
-			.orderby(si.creation)
-			.limit(1)
-			.run()
-		)
+	communication_count = (
+		frappe.qb.from_(comm)
+		.select(Count("*"))
+		.where((comm.sender == d.contact_email) & (Date(comm.communication_date) <= invoice_date))
+		.run()
+	)[0][0]
 
-		if not invoice:
-			continue
+	if not communication_count:
+		return
 
-		invoice_date = invoice[0][0]
+	first_contact = get_first_contact_date(d.contact_email)
+	if not first_contact:
+		return
 
-		communication_count = (
-			frappe.qb.from_(comm)
-			.select(Count("*"))
-			.where((comm.sender == d.contact_email) & (Date(comm.communication_date) <= invoice_date))
-			.run()
-		)[0][0]
+	return {
+		"customer": d.customer_name,
+		"interactions": communication_count,
+		"duration": flt(date_diff(invoice_date, first_contact)),
+		"support_tickets": len(frappe.db.get_all("Issue", {"raised_by": d.contact_email})),
+	}
 
-		if not communication_count:
-			continue
 
-		first_contact = (
-			frappe.qb.from_(comm)
-			.select(Date(comm.communication_date))
-			.where((comm.recipients == d.contact_email) & comm.communication_date.isnotnull())
-			.orderby(comm.communication_date)
-			.limit(1)
-			.run()
-		)
-		first_contact = first_contact[0][0] if first_contact else None
-		if not first_contact:
-			continue
+def get_first_contact_date(email: str):
+	comm = frappe.qb.DocType("Communication")
+	communications = (
+		frappe.qb.from_(comm)
+		.select(comm.recipients, Date(comm.communication_date))
+		.where(comm.recipients.like(f"%{email}%") & comm.communication_date.isnotnull())
+		.orderby(comm.communication_date)
+		.run()
+	)
+	for recipients, communication_date in communications:
+		if is_recipient(email, recipients):
+			return communication_date
 
-		duration = flt(date_diff(invoice_date, first_contact))
 
-		support_tickets = len(frappe.db.get_all("Issue", {"raised_by": d.contact_email}))
-		communication_list.append(
-			{
-				"customer": d.customer_name,
-				"interactions": communication_count,
-				"duration": duration,
-				"support_tickets": support_tickets,
-			}
-		)
-	return communication_list
+def is_recipient(email: str, recipients: str) -> bool:
+	return any(parse_addr(recipient)[1].lower() == email.lower() for recipient in split_emails(recipients))

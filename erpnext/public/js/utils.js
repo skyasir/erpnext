@@ -6,7 +6,6 @@ frappe.provide("erpnext.stock.utils");
 
 $.extend(erpnext, {
 	get_currency: function (company) {
-		if (!company && cur_frm) company = cur_frm.doc.company;
 		if (company)
 			return frappe.get_doc(":Company", company)?.default_currency || frappe.boot.sysdefaults.currency;
 		else return frappe.boot.sysdefaults.currency;
@@ -110,13 +109,10 @@ $.extend(erpnext, {
 		frm.fields_dict[child_name].grid.reset_grid();
 	},
 
-	toggle_naming_series: function () {
-		if (
-			cur_frm &&
-			cur_frm.fields_dict.naming_series &&
-			cur_frm.meta.naming_rule == 'By "Naming Series" field'
-		) {
-			cur_frm.toggle_display("naming_series", cur_frm.doc.__islocal ? true : false);
+	// nosemgrep: frappe-semgrep-rules.rules.frappe-cur-frm-usage
+	toggle_naming_series: function (frm = cur_frm) {
+		if (frm?.fields_dict.naming_series && frm.meta.naming_rule == 'By "Naming Series" field') {
+			frm.toggle_display("naming_series", frm.doc.__islocal ? true : false);
 		}
 	},
 
@@ -171,6 +167,50 @@ $.extend(erpnext, {
 });
 
 $.extend(erpnext.utils, {
+	async load_serial_batch_titles(item_code, rows) {
+		await Promise.all(
+			[
+				["Serial No", "serial_no"],
+				["Batch", "batch_no"],
+			].map(async ([doctype, field]) => {
+				const names = [...new Set(rows.map((row) => row[field]))].filter(
+					(name) => name && !frappe.utils.get_link_title(doctype, name)
+				);
+				if (!names.length) return;
+				const numbers = await frappe.xcall(
+					"erpnext.stock.doctype.serial_and_batch_bundle.api.get_serial_batch_numbers",
+					{ item_code, doctype, names },
+					"GET"
+				);
+				for (const [name, number] of Object.entries(numbers)) {
+					frappe.utils.add_link_title(doctype, name, number);
+				}
+			})
+		);
+	},
+
+	format_serial_batch_number(value, row, column, data, default_formatter) {
+		const reference = column.serial_batch;
+		if (!reference) {
+			return default_formatter(value, row, column, data);
+		}
+		const name = data?.[reference.fieldname];
+		const label = frappe.utils.escape_html(value || "");
+		if (
+			!name ||
+			(reference.multiple && /[\n,]/.test(name)) ||
+			!frappe.model.can_read(reference.doctype)
+		) {
+			return label;
+		}
+		return frappe.utils.get_form_link(
+			reference.doctype,
+			reference.multiple ? name.trim() : name,
+			true,
+			label
+		);
+	},
+
 	set_party_dashboard_indicators: function (frm) {
 		if (frm.doc.__onload && frm.doc.__onload.dashboard_info) {
 			var company_wise_info = frm.doc.__onload.dashboard_info;
@@ -214,7 +254,8 @@ $.extend(erpnext.utils, {
 	},
 
 	view_serial_batch_nos: function (frm) {
-		if (!frm.doc?.items) {
+		// the Serial and Batch Summary report only lists submitted bundles
+		if (!frm.doc?.items || frm.doc.docstatus !== 1) {
 			return;
 		}
 
@@ -309,6 +350,7 @@ $.extend(erpnext.utils, {
 		if (tc_name) {
 			return frappe.call({
 				method: "erpnext.setup.doctype.terms_and_conditions.terms_and_conditions.get_terms_and_conditions",
+				type: "QUERY",
 				args: {
 					template_name: tc_name,
 					doc: doc,
@@ -327,25 +369,74 @@ $.extend(erpnext.utils, {
 		});
 	},
 
+	add_blank_option_to_dimension_filter: function (filter) {
+		if (filter.has_blank_option) {
+			return;
+		}
+
+		const blank_option = {
+			// Document names cannot contain ">", so this cannot collide with a dimension value.
+			value: "__blank__>",
+			label: __("Not Set"),
+			description: __("Not Set"),
+		};
+		const get_data =
+			filter.get_data?.bind(filter) ||
+			((txt) => {
+				const query = filter.get_query?.call(filter) || {};
+				return frappe.db.get_link_options(filter.options, txt, query.filters);
+			});
+		const on_make = filter.on_make;
+
+		filter.fieldtype = "MultiSelectList";
+		filter.on_make = function (control) {
+			on_make?.call(this, control);
+			control._options = [
+				blank_option,
+				...(control._options || []).filter((option) => option.value !== blank_option.value),
+			];
+		};
+		filter.get_data = (txt) =>
+			Promise.resolve(get_data(txt)).then((options) => [blank_option, ...(options || [])]);
+		filter.has_blank_option = true;
+	},
+
 	add_dimensions: function (report_name, index) {
 		let filters = frappe.query_reports[report_name].filters;
+		filters
+			.filter((filter) => ["cost_center", "project"].includes(filter.fieldname))
+			.forEach((filter) => erpnext.utils.add_blank_option_to_dimension_filter(filter));
 
 		frappe.call({
-			method: "erpnext.accounts.doctype.accounting_dimension.accounting_dimension.get_dimensions",
+			method: "erpnext.accounts.doctype.accounting_dimension.accounting_dimension.get_dimensions_for_user",
+			type: "GET",
 			callback: function (r) {
 				let accounting_dimensions = r.message[0];
 				accounting_dimensions.forEach((dimension) => {
-					let found = filters.some((el) => el.fieldname === dimension["fieldname"]);
+					let filter = filters.find((el) => el.fieldname === dimension["fieldname"]);
+					let fieldname = dimension["fieldname"];
 
-					if (!found) {
-						filters.splice(index, 0, {
-							fieldname: dimension["fieldname"],
+					if (filter && filter.fieldtype !== "MultiSelectList") {
+						fieldname = frappe.query_reports[report_name].dimension_filter_aliases?.[fieldname];
+						if (!fieldname) return;
+						filter = null;
+					}
+
+					if (!filter) {
+						filter = {
+							fieldname,
 							label: __(dimension["label"]),
 							fieldtype: "MultiSelectList",
 							get_data: function (txt) {
-								return frappe.db.get_link_options(dimension["document_type"], txt);
+								return erpnext.utils.get_link_options(dimension["document_type"], txt);
 							},
-						});
+						};
+						filters.splice(index, 0, filter);
+					}
+
+					// Existing scalar filters may have report-specific handling.
+					if (filter.fieldtype === "MultiSelectList") {
+						erpnext.utils.add_blank_option_to_dimension_filter(filter);
 					}
 				});
 			},
@@ -357,6 +448,7 @@ $.extend(erpnext.utils, {
 
 		frappe.call({
 			method: "erpnext.stock.doctype.inventory_dimension.inventory_dimension.get_inventory_dimensions",
+			type: "GET",
 			callback: function (r) {
 				if (r.message && r.message.length) {
 					r.message.forEach((dimension) => {
@@ -367,18 +459,19 @@ $.extend(erpnext.utils, {
 								fieldname: dimension["fieldname"],
 								label: __(dimension["doctype"]),
 								fieldtype: "MultiSelectList",
-								depends_on:
-									report_name === "Stock Balance"
-										? "eval:doc.show_dimension_wise_stock === 1"
-										: "",
+								depends_on: ["Stock Balance", "Serial and Batch Wise Stock Balance"].includes(
+									report_name
+								)
+									? "eval:doc.show_dimension_wise_stock === 1"
+									: "",
 								get_data: function (txt) {
-									return frappe.db.get_link_options(dimension["doctype"], txt);
+									return erpnext.utils.get_link_options(dimension["doctype"], txt);
 								},
 							});
 						} else {
 							existing_filter[0]["fieldtype"] = "MultiSelectList";
 							existing_filter[0]["get_data"] = function (txt) {
-								return frappe.db.get_link_options(dimension["doctype"], txt);
+								return erpnext.utils.get_link_options(dimension["doctype"], txt);
 							};
 						}
 					});
@@ -426,6 +519,26 @@ $.extend(erpnext.utils, {
 		}
 		return rows;
 	},
+	/**
+	 * Row flags for the Account / Cost Center trees: the caller's badges plus
+	 * a shared "Disabled" marker for records shown through the tree's
+	 * "include disabled" toggle.
+	 * @param {Object} node tree node (from treeview_settings.onrender)
+	 * @param {Array<string|HTMLElement>} flags badge markup / elements
+	 */
+	render_tree_node_flags: function (node, flags = []) {
+		if (cint(node.data?.disabled)) {
+			flags.push(frappe.ui.badge({ label: __("Disabled"), variant: "outline" }));
+			node.$tree_link.find("a.tree-label").addClass("text-ink-gray-5");
+		}
+		if (!flags.length) return;
+		const $flags = $(
+			'<span class="tree-node-flags inline-flex items-center gap-1.5 ms-2 shrink-0"></span>'
+		);
+		flags.forEach((flag) => $flags.append(flag));
+		$flags.insertAfter(node.$tree_link.find("a.tree-label"));
+	},
+
 	get_tree_options: function (option) {
 		// get valid options for tree based on user permission & locals dict
 		let unscrub_option = frappe.model.unscrub(option);
@@ -514,6 +627,11 @@ $.extend(erpnext.utils, {
 		});
 	},
 
+	get_link_options: function (doctype, txt, filters) {
+		const page_length = cint(frappe.boot.sysdefaults?.link_field_results_limit) || 10;
+		return frappe.db.get_link_options(doctype, txt, filters, page_length);
+	},
+
 	get_fiscal_year: function (date, with_dates = false, raise_on_missing = true) {
 		if (!frappe.boot.setup_complete) {
 			return;
@@ -560,7 +678,49 @@ $.extend(erpnext.utils, {
 			});
 		}
 	},
+
+	// round off flag of each tax withholding category, as last read from the server
+	tax_withholding_round_off: {},
+
+	set_withholding_amount: function (cdt, cdn) {
+		const category = frappe.get_doc(cdt, cdn).tax_withholding_category;
+		const round_off = erpnext.utils.tax_withholding_round_off;
+
+		const set_amount = () => {
+			const row = frappe.get_doc(cdt, cdn);
+			if (!row || row.docstatus) return;
+
+			const digits = round_off[category] ? 0 : precision("withholding_amount", row);
+			const withholding_amount = flt((row.taxable_amount * row.tax_rate) / 100, digits);
+			frappe.model.set_value(cdt, cdn, "withholding_amount", withholding_amount);
+		};
+
+		// set the amount at once, so that a save right after the edit does not send the old one
+		set_amount();
+		if (!category) return;
+
+		// a save waits for this call, and the callback runs before the save goes on;
+		// frappe.db.get_value would run it in a later promise, after the save resumes
+		frappe.call({
+			url: "/api/v2/document/Tax%20Withholding%20Category",
+			type: "GET",
+			api_version: "v2",
+			args: { fields: ["round_off_tax_amount"], filters: { name: category }, limit: 1 },
+			callback: (r) => {
+				const flag = cint(r.data[0]?.round_off_tax_amount);
+				if (flag === round_off[category]) return;
+
+				round_off[category] = flag;
+				set_amount();
+			},
+		});
+	},
 });
+
+erpnext.utils.get_default_account = function (company, purpose) {
+	// purpose is a key of erpnext.accounts.default_accounts, for example "RECEIVABLE"
+	return locals[":Company"]?.[company]?.default_accounts?.[purpose];
+};
 
 erpnext.utils.confirm_negative_stock = function (frm) {
 	if (!frm.doc.allow_negative_stock) return;
@@ -620,6 +780,7 @@ erpnext.utils.select_alternate_items = function (opts) {
 							if (item_code && warehouse) {
 								frappe.call({
 									method: "erpnext.stock.utils.get_latest_stock_qty",
+									type: "GET",
 									args: {
 										item_code: item_code,
 										warehouse: warehouse,
@@ -654,6 +815,7 @@ erpnext.utils.select_alternate_items = function (opts) {
 							if (item_code && warehouse) {
 								frappe.call({
 									method: "erpnext.stock.utils.get_latest_stock_qty",
+									type: "GET",
 									args: {
 										item_code: item_code,
 										warehouse: warehouse,
@@ -678,8 +840,8 @@ erpnext.utils.select_alternate_items = function (opts) {
 				],
 			},
 		],
-		primary_action: function () {
-			const args = this.get_values()["alternative_items"];
+		primary_action: function (values) {
+			const args = values.alternative_items;
 			const alternative_items = args.filter((d) => {
 				if (d.alternate_item && d.item_code != d.alternate_item) {
 					return true;
@@ -729,25 +891,61 @@ erpnext.utils.update_child_items = function (opts) {
 	const child_meta = frappe.get_meta(`${frm.doc.doctype} Item`);
 	const has_reserved_stock = opts.has_reserved_stock ? true : false;
 	const get_precision = (fieldname) => child_meta.fields.find((f) => f.fieldname == fieldname).precision;
+	const get_item_details = (item_code, row) =>
+		frm.call({
+			method: "erpnext.stock.get_item_details.get_item_details",
+			args: {
+				doc: frm.doc,
+				ctx: {
+					item_code: item_code,
+					set_warehouse: frm.doc.set_warehouse,
+					customer: frm.doc.customer || frm.doc.party_name,
+					quotation_to: frm.doc.quotation_to,
+					supplier: frm.doc.supplier,
+					currency: frm.doc.currency,
+					is_internal_supplier: frm.doc.is_internal_supplier,
+					is_internal_customer: frm.doc.is_internal_customer,
+					conversion_rate: frm.doc.conversion_rate,
+					price_list: frm.doc.selling_price_list || frm.doc.buying_price_list,
+					price_list_currency: frm.doc.price_list_currency,
+					plc_conversion_rate: frm.doc.plc_conversion_rate,
+					company: frm.doc.company,
+					order_type: frm.doc.order_type,
+					is_pos: cint(frm.doc.is_pos),
+					is_return: cint(frm.doc.is_return),
+					is_subcontracted: frm.doc.is_subcontracted,
+					ignore_pricing_rule: frm.doc.ignore_pricing_rule,
+					doctype: frm.doc.doctype,
+					name: frm.doc.name,
+					qty: row.qty || 1,
+					uom: row.uom,
+					pos_profile: cint(frm.doc.is_pos) ? frm.doc.pos_profile : "",
+					tax_category: frm.doc.tax_category,
+					child_doctype: frm.doc.doctype + " Item",
+				},
+			},
+		});
 
-	this.data = frm.doc[opts.child_docname].map((d) => {
-		return {
-			docname: d.name,
-			name: d.name,
-			item_code: d.item_code,
-			item_name: d.item_name,
-			delivery_date: d.delivery_date,
-			schedule_date: d.schedule_date,
-			conversion_factor: d.conversion_factor,
-			qty: d.qty,
-			rate: d.rate,
-			uom: d.uom,
-			warehouse: d.warehouse,
-			fg_item: d.fg_item,
-			fg_item_qty: d.fg_item_qty,
-			description: d.description,
-		};
-	});
+	this.data = frm.doc[opts.child_docname]
+		.filter((d) => !d.closed)
+		.map((d) => {
+			return {
+				docname: d.name,
+				name: d.name,
+				item_code: d.item_code,
+				item_name: d.item_name,
+				delivery_date: d.delivery_date,
+				schedule_date: d.schedule_date,
+				conversion_factor: d.conversion_factor,
+				qty: d.qty,
+				rate: d.rate,
+				uom: d.uom,
+				warehouse: d.warehouse,
+				fg_item: d.fg_item,
+				fg_item_qty: d.fg_item_qty,
+				description: d.description,
+			};
+		});
 
 	const fields = [
 		{
@@ -761,8 +959,7 @@ erpnext.utils.update_child_items = function (opts) {
 			fieldname: "item_code",
 			options: "Item",
 			in_list_view: 1,
-			read_only: 0,
-			disabled: 0,
+			read_only_depends_on: "eval:doc.docname",
 			label: __("Item Code"),
 			formatter: (value) => value,
 			get_query: function () {
@@ -775,10 +972,14 @@ erpnext.utils.update_child_items = function (opts) {
 					}
 				} else if (frm.doc.doctype == "Purchase Order") {
 					if (frm.doc.is_subcontracted) {
-						filters = { is_stock_item: 0 };
+						filters = { is_purchase_item: 1, is_stock_item: 0 };
 					} else {
 						filters = { is_purchase_item: 1 };
 					}
+				} else if (frm.doc.doctype == "Quotation") {
+					filters = { is_sales_item: 1 };
+				} else if (frm.doc.doctype == "Supplier Quotation") {
+					filters = { is_purchase_item: 1 };
 				}
 				return {
 					query: "erpnext.controllers.queries.item_query",
@@ -788,68 +989,36 @@ erpnext.utils.update_child_items = function (opts) {
 			change: function () {
 				const me = this;
 
-				frm.call({
-					method: "erpnext.stock.get_item_details.get_item_details",
-					args: {
-						doc: frm.doc,
-						ctx: {
-							item_code: this.value,
-							set_warehouse: frm.doc.set_warehouse,
-							customer: frm.doc.customer || frm.doc.party_name,
-							quotation_to: frm.doc.quotation_to,
-							supplier: frm.doc.supplier,
-							currency: frm.doc.currency,
-							is_internal_supplier: frm.doc.is_internal_supplier,
-							is_internal_customer: frm.doc.is_internal_customer,
-							conversion_rate: frm.doc.conversion_rate,
-							price_list: frm.doc.selling_price_list || frm.doc.buying_price_list,
-							price_list_currency: frm.doc.price_list_currency,
-							plc_conversion_rate: frm.doc.plc_conversion_rate,
-							company: frm.doc.company,
-							order_type: frm.doc.order_type,
-							is_pos: cint(frm.doc.is_pos),
-							is_return: cint(frm.doc.is_return),
-							is_subcontracted: frm.doc.is_subcontracted,
-							ignore_pricing_rule: frm.doc.ignore_pricing_rule,
-							doctype: frm.doc.doctype,
-							name: frm.doc.name,
-							qty: me.doc.qty || 1,
-							uom: me.doc.uom,
-							pos_profile: cint(frm.doc.is_pos) ? frm.doc.pos_profile : "",
-							tax_category: frm.doc.tax_category,
-							child_doctype: frm.doc.doctype + " Item",
-						},
-					},
-					callback: function (r) {
-						if (r.message) {
-							const {
-								qty,
-								price_list_rate: rate,
-								uom,
-								conversion_factor,
-								item_name,
-								bom_no,
-								description,
-								warehouse,
-							} = r.message;
-							const row = dialog.fields_dict.trans_items.df.data.find(
-								(row) => row.name == me.doc.name
-							);
-							if (row) {
-								Object.assign(row, {
-									conversion_factor: me.doc.conversion_factor || conversion_factor,
-									uom: me.doc.uom || uom,
-									qty: me.doc.qty || qty,
-									rate: me.doc.rate || rate,
-									item_name: item_name,
-									bom_no: bom_no,
-									description: me.doc.description || description,
-									warehouse: me.doc.docname ? me.doc.warehouse : warehouse,
-								});
-								dialog.fields_dict.trans_items.grid.refresh();
-							}
+				get_item_details(this.value, me.doc).then((r) => {
+					if (r.message) {
+						const {
+							qty,
+							price_list_rate,
+							uom,
+							conversion_factor,
+							item_name,
+							bom_no,
+							description,
+							warehouse,
+						} = r.message;
+						const row = dialog.fields_dict.trans_items.df.data.find(
+							(row) => row.name == me.doc.name
+						);
+						if (row) {
+							Object.assign(row, {
+								conversion_factor: me.doc.conversion_factor || conversion_factor,
+								uom: me.doc.uom || uom,
+								qty: me.doc.qty || qty,
+								rate: me.doc.rate || price_list_rate,
+								price_list_rate: price_list_rate,
+								item_name: item_name,
+								bom_no: bom_no,
+								description: me.doc.description || description,
+								warehouse: warehouse,
+							});
+							dialog.fields_dict.trans_items.grid.refresh();
 						}
-					},
+					}
 				});
 			},
 		},
@@ -867,9 +1036,14 @@ erpnext.utils.update_child_items = function (opts) {
 			read_only: 0,
 			label: __("UOM"),
 			reqd: 1,
+			get_query: (row) => ({
+				query: "erpnext.controllers.queries.get_item_uom_query",
+				filters: { item_code: row.item_code },
+			}),
 			onchange: function () {
 				frappe.call({
 					method: "erpnext.stock.get_item_details.get_conversion_factor",
+					type: "GET",
 					args: { item_code: this.doc.item_code, uom: this.value },
 					callback: (r) => {
 						if (!r.exc) {
@@ -886,6 +1060,12 @@ erpnext.utils.update_child_items = function (opts) {
 						}
 					},
 				});
+
+				if (!this.doc.docname) {
+					get_item_details(this.doc.item_code, this.doc).then((r) => {
+						this.doc.price_list_rate = r.message.price_list_rate;
+					});
+				}
 			},
 		},
 		{
@@ -968,11 +1148,7 @@ erpnext.utils.update_child_items = function (opts) {
 				label: __("Finished Good Item"),
 				get_query: () => {
 					return {
-						filters: {
-							is_stock_item: 1,
-							is_sub_contracted_item: 1,
-							default_bom: ["!=", ""],
-						},
+						query: "erpnext.controllers.queries.subcontracted_item_query",
 					};
 				},
 			},
@@ -1008,7 +1184,12 @@ erpnext.utils.update_child_items = function (opts) {
 			},
 		],
 		primary_action: function () {
-			if (frm.doctype == "Sales Order" && has_reserved_stock && frm.doc.is_subcontracted == 0) {
+			if (
+				frm.doctype == "Sales Order" &&
+				has_reserved_stock &&
+				frm.doc.is_subcontracted == 0 &&
+				!frm.doc.per_picked
+			) {
 				this.hide();
 				frappe.confirm(
 					__(
@@ -1045,15 +1226,18 @@ erpnext.utils.update_child_items = function (opts) {
 };
 
 erpnext.utils.map_current_doc = function (opts) {
+	// nosemgrep: frappe-semgrep-rules.rules.frappe-cur-frm-usage
+	const frm = opts.target || cur_frm;
+
 	function _map() {
-		if ($.isArray(cur_frm.doc.items) && cur_frm.doc.items.length > 0) {
+		if ($.isArray(frm.doc.items) && frm.doc.items.length > 0) {
 			// remove first item row if empty
-			if (!cur_frm.doc.items[0].item_code) {
-				cur_frm.doc.items = cur_frm.doc.items.splice(1);
+			if (!frm.doc.items[0].item_code) {
+				frm.doc.items = frm.doc.items.splice(1);
 			}
 
 			// find the doctype of the items table
-			var items_doctype = frappe.meta.get_docfield(cur_frm.doctype, "items").options;
+			var items_doctype = frappe.meta.get_docfield(frm.doctype, "items").options;
 
 			// find the link fieldname from items table for the given
 			// source_doctype
@@ -1066,7 +1250,7 @@ erpnext.utils.map_current_doc = function (opts) {
 			var already_set = false;
 			var item_qty_map = {};
 
-			$.each(cur_frm.doc.items, function (i, d) {
+			$.each(frm.doc.items, function (i, d) {
 				opts.source_name.forEach(function (src) {
 					if (d[link_fieldname] == src) {
 						already_set = true;
@@ -1090,7 +1274,7 @@ erpnext.utils.map_current_doc = function (opts) {
 
 					if (already_set) {
 						frappe.msgprint(
-							__("You have already selected items from {0} {1}", [opts.source_doctype, src])
+							__("You have already selected items from {0} {1}", [__(opts.source_doctype), src])
 						);
 						return;
 					}
@@ -1106,7 +1290,7 @@ erpnext.utils.map_current_doc = function (opts) {
 			args: {
 				method: opts.method,
 				source_names: opts.source_name,
-				target_doc: cur_frm.doc,
+				target_doc: frm.doc,
 				args: opts.args,
 			},
 			freeze: true,
@@ -1114,8 +1298,8 @@ erpnext.utils.map_current_doc = function (opts) {
 			callback: function (r) {
 				if (!r.exc) {
 					frappe.model.sync(r.message);
-					cur_frm.dirty();
-					cur_frm.refresh();
+					frm.dirty();
+					frm.refresh();
 				}
 			},
 		});
@@ -1137,7 +1321,7 @@ erpnext.utils.map_current_doc = function (opts) {
 	if (opts.source_doctype) {
 		let data_fields = [];
 		if (["Purchase Receipt", "Delivery Note", "Purchase Invoice"].includes(opts.source_doctype)) {
-			let target_meta = frappe.get_meta(cur_frm.doc.doctype);
+			let target_meta = frappe.get_meta(frm.doc.doctype);
 			if (target_meta.fields.find((f) => f.fieldname === "taxes")) {
 				data_fields.push({
 					fieldname: "merge_taxes",
@@ -1158,6 +1342,7 @@ erpnext.utils.map_current_doc = function (opts) {
 			allow_child_item_selection: opts.allow_child_item_selection,
 			child_fieldname: opts.child_fieldname,
 			child_columns: opts.child_columns,
+			columns: opts.columns,
 			size: opts.size,
 			action: function (selections, args) {
 				let values = selections;
@@ -1211,7 +1396,10 @@ frappe.form.link_formatters["Project"] = function (value, doc, df) {
  * @returns {string} - The link value with the added title.
  */
 function add_link_title(value, doc, df, title_field) {
-	if (value && doc[title_field]) {
+	const title_belongs_to_value =
+		(df.options !== df.parent || value === doc.name) &&
+		!is_title_fetched_from_another_link(value, doc, df, title_field);
+	if (value && title_belongs_to_value && doc[title_field]) {
 		if (doc[title_field] !== value && doc[df.fieldname] === value) {
 			return value + ": " + doc[title_field];
 		} else if (doc.doctype == df.parent) {
@@ -1222,6 +1410,12 @@ function add_link_title(value, doc, df, title_field) {
 	} else {
 		return value;
 	}
+}
+
+// e.g. employee_name fetched from employee does not describe reports_to
+function is_title_fetched_from_another_link(value, doc, df, title_field) {
+	const fetch_from = frappe.meta.get_docfield(df.parent || doc.doctype, title_field)?.fetch_from;
+	return Boolean(fetch_from) && doc[fetch_from.split(".")[0]] !== value;
 }
 
 // add description on posting time
@@ -1238,7 +1432,7 @@ $(document).on("app_ready", function () {
 			],
 			function (i, d) {
 				frappe.ui.form.on(d, "onload", function (frm) {
-					cur_frm.set_df_property("posting_time", "description", frappe.sys_defaults.time_zone);
+					frm.set_df_property("posting_time", "description", frappe.sys_defaults.time_zone);
 				});
 			}
 		);
@@ -1254,6 +1448,7 @@ $(document).on("app_ready", function () {
 
 				frappe.call({
 					method: "erpnext.support.doctype.service_level_agreement.service_level_agreement.get_service_level_agreement_filters",
+					type: "GET",
 					args: {
 						doctype: frm.doc.doctype,
 						name: frm.doc.service_level_agreement,
@@ -1286,14 +1481,10 @@ $(document).on("app_ready", function () {
 					frm.doc.service_level_agreement &&
 					["First Response Due", "Resolution Due"].includes(frm.doc.agreement_status)
 				) {
-					frappe.call({
-						method: "frappe.client.get",
-						args: {
-							doctype: "Service Level Agreement",
-							name: frm.doc.service_level_agreement,
-						},
-						callback: function (data) {
-							let statuses = data.message.pause_sla_on;
+					frappe.db
+						.get_doc("Service Level Agreement", frm.doc.service_level_agreement)
+						.then((sla) => {
+							let statuses = sla.pause_sla_on;
 							const hold_statuses = [];
 							$.each(statuses, (_i, entry) => {
 								hold_statuses.push(entry.status);
@@ -1318,10 +1509,9 @@ $(document).on("app_ready", function () {
 										"</div>"
 								);
 							} else {
-								set_time_to_resolve_and_response(frm, data.message.apply_sla_for_resolution);
+								set_time_to_resolve_and_response(frm, sla.apply_sla_for_resolution);
 							}
-						},
-					});
+						});
 				} else if (frm.doc.service_level_agreement) {
 					frm.dashboard.clear_headline();
 
@@ -1414,7 +1604,13 @@ function attach_selector_button(inner_text, append_loction, context, grid_row) {
 $.extend(erpnext.stock.utils, {
 	set_item_details_using_barcode(frm, child_row, callback) {
 		const barcode_scanner = new erpnext.utils.BarcodeScanner({ frm: frm });
-		barcode_scanner.scan_api_call(child_row.barcode, callback);
+		barcode_scanner.scan_api_call(child_row.barcode, async (r) => {
+			if (r.message?.candidates) {
+				r.message = await erpnext.utils.BarcodeScanner.select_scan_match(r.message.candidates);
+				if (!r.message) return;
+			}
+			return callback(r);
+		});
 	},
 
 	get_serial_range(range_string, separator) {
@@ -1439,8 +1635,13 @@ $.extend(erpnext.stock.utils, {
 		const length_difference = start_str.length - end_str.length;
 		const start_int = parseInt(start_str.substring(length_difference));
 
-		if (isNaN(start_int) || isNaN(end_int)) {
+		if (isNaN(start_int) || isNaN(end_int) || end_int < start_int) {
 			return;
+		}
+
+		const max_serial_nos = 100000;
+		if (end_int - start_int >= max_serial_nos) {
+			frappe.throw(__("A Serial No Range cannot have more than {0} Serial Nos", [max_serial_nos]));
 		}
 
 		const serial_numbers = Array(end_int - start_int + 1)
@@ -1452,3 +1653,18 @@ $.extend(erpnext.stock.utils, {
 		});
 	},
 });
+
+erpnext.utils.task_priority_html = function (priority) {
+	if (!priority) return "";
+	const icons = {
+		Urgent: "priority-urgent",
+		High: "priority-high",
+		Medium: "priority-medium",
+		Low: "priority-low",
+	};
+	const icon = icons[priority]
+		? frappe.utils.icon(icons[priority], "sm", "", "", "mr-2 text-ink-gray-7", true)
+		: "";
+	const label = frappe.utils.escape_html(__(priority));
+	return `<span class="inline-flex items-center whitespace-nowrap">${icon}<span>${label}</span></span>`;
+};

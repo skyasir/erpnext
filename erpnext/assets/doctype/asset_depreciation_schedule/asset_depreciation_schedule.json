@@ -3,7 +3,9 @@
  "allow_rename": 1,
  "autoname": "naming_series:",
  "creation": "2022-10-31 15:03:35.424877",
+ "description": "When an asset depreciates, and by how much.",
  "doctype": "DocType",
+ "documentation": "https://docs.frappe.io/erpnext/asset-depreciation",
  "editable_grid": 1,
  "engine": "InnoDB",
  "field_order": [
@@ -39,9 +41,10 @@
    "fieldtype": "Link",
    "in_list_view": 1,
    "label": "Asset",
-   "link_filters": "[[\"Asset\",\"docstatus\",\"<\",\"2\"],[\"Asset\",\"company\",\"=\",\"eval:doc.company\"]]",
+   "link_filters": "[[\"Asset\",\"docstatus\",\"<\",\"2\"]]",
    "options": "Asset",
-   "reqd": 1
+   "reqd": 1,
+   "search_index": 1
   },
   {
    "fieldname": "naming_series",
@@ -120,7 +123,7 @@
   },
   {
    "fieldname": "notes",
-   "fieldtype": "Small Text",
+   "fieldtype": "Text Editor",
    "label": "Notes",
    "read_only": 1
   },
@@ -212,10 +215,11 @@
    "read_only": 1
   }
  ],
+ "icon": "trending-down",
  "index_web_pages_for_search": 1,
  "is_submittable": 1,
  "links": [],
- "modified": "2025-05-23 01:17:16.708004",
+ "modified": "2026-12-11 09:47:08.861186",
  "modified_by": "Administrator",
  "module": "Assets",
  "name": "Asset Depreciation Schedule",

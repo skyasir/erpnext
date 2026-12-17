@@ -9,10 +9,15 @@ frappe.ui.form.on("Shipping Rule", {
 	},
 
 	company: function (frm) {
+		if (frm.previous_company !== frm.doc.company) {
+			frm.previous_company = frm.doc.company;
+			frm.set_value("account", "");
+		}
 		erpnext.accounts.dimensions.update_dimension(frm, frm.doctype);
 	},
 
 	refresh: function (frm) {
+		frm.previous_company = frm.doc.company;
 		frm.set_query("account", function () {
 			return {
 				filters: {
@@ -22,6 +27,11 @@ frappe.ui.form.on("Shipping Rule", {
 		});
 
 		frm.trigger("toggle_reqd");
+		frm.set_intro(
+			__(
+				"Shipping charges are added after the taxes, so no tax is charged on them. To charge tax on shipping, add it to the transaction as a service item instead."
+			)
+		);
 	},
 	calculate_based_on: function (frm) {
 		frm.trigger("toggle_reqd");

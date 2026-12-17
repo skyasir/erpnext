@@ -2,8 +2,8 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 	constructor(frm, item, callback) {
 		this.frm = frm;
 		this.item = item;
-		this.qty = item.qty;
 		this.callback = callback;
+		this.serial_field = this.item.is_rejected ? "rejected_serial_no" : "serial_no";
 		this.bundle = this.item?.is_rejected
 			? this.item.rejected_serial_and_batch_bundle
 			: this.item.serial_and_batch_bundle;
@@ -18,11 +18,11 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 			this.based_on = "FIFO";
 		}
 
-		this.make();
+		await this.make();
 		this.render_data();
 	}
 
-	make() {
+	async make() {
 		let label = this.item?.has_serial_no ? __("Serial Nos") : __("Batch Nos");
 		let primary_label = this.bundle ? __("Update") : __("Add");
 
@@ -42,39 +42,64 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 			secondary_action: () => this.edit_full_form(),
 		});
 
-		this.dialog.show();
-		this.$scan_btn = this.dialog.$wrapper.find(".link-btn");
-		this.$scan_btn.css("display", "inline");
-
 		let qty = this.item.stock_qty || this.item.transfer_qty || this.item.qty;
 
 		if (this.item?.is_rejected) {
-			qty = this.item.rejected_qty;
+			qty = flt(
+				this.item.rejected_qty * flt(this.item.conversion_factor || 1),
+				precision("stock_qty", this.item)
+			);
 		}
 
 		qty = Math.abs(qty);
+		this.qty = qty;
+		this.warehouse = this.get_warehouse();
+		this.keep_initial_rows = this.has_initial_rows();
 		if (qty > 0) {
-			this.dialog.set_value("qty", qty).then(() => {
-				if (this.item.serial_no && !this.item.serial_and_batch_bundle) {
-					let serial_nos = this.item.serial_no.split("\n");
-					if (serial_nos.length > 1) {
-						serial_nos.forEach((serial_no) => {
-							this.dialog.fields_dict.entries.df.data.push({
-								serial_no: serial_no,
-								batch_no: this.item.batch_no,
-							});
-						});
-					} else {
-						this.dialog.set_value("scan_serial_no", this.item.serial_no);
-					}
-					frappe.model.set_value(this.item.doctype, this.item.name, "serial_no", "");
-				} else if (this.item.batch_no && !this.item.serial_and_batch_bundle) {
-					this.dialog.set_value("scan_batch_no", this.item.batch_no);
-					frappe.model.set_value(this.item.doctype, this.item.name, "batch_no", "");
-				}
+			await this.dialog.set_value("qty", qty);
+		}
+		await this.set_initial_entries(qty);
 
-				this.dialog.fields_dict.entries.grid.refresh();
-			});
+		this.dialog.show();
+		this.$scan_btn = this.dialog.$wrapper.find(".link-btn");
+		this.$scan_btn.css("display", "inline");
+	}
+
+	async set_initial_entries(qty) {
+		if (this.bundle) return;
+
+		const serial_nos = (this.item[this.serial_field] || "")
+			.split(/[\n,]+/)
+			.map((number) => number.trim())
+			.filter(Boolean);
+		const batch_no = this.item.batch_no;
+		let batch_number;
+		if (batch_no) {
+			const numbers = await frappe.xcall(
+				"erpnext.stock.doctype.serial_and_batch_bundle.api.get_serial_batch_numbers",
+				{ item_code: this.item.item_code, doctype: "Batch", names: [batch_no] },
+				"GET"
+			);
+			batch_number = numbers[batch_no];
+			if (!batch_number) {
+				frappe.throw(__("Please select a valid Batch No for this Item in the transaction row"));
+			}
+			frappe.utils.add_link_title("Batch", batch_no, batch_number);
+		}
+
+		if (serial_nos.length) {
+			const table = this.dialog.fields_dict.entries;
+			table.df.data = serial_nos.map((serial_no) => ({
+				serial_number: serial_no,
+				batch_no,
+				qty: 1,
+				from_item_row: true,
+			}));
+			table.grid.refresh();
+			this.dialog.set_value("enter_manually", 0);
+			this.dialog.refresh_dependency();
+		} else if (batch_no) {
+			this.set_data([{ batch_no, qty }]);
 		}
 	}
 
@@ -189,16 +214,22 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 			fields = [...fields, ...this.get_attach_field()];
 		}
 
+		const entries_depends_on = "eval:doc.enter_manually !== 1 || doc.entries?.length > 0";
+
+		if (this.can_bulk_assign_batch()) {
+			fields = [...fields, ...this.get_bulk_batch_fields(entries_depends_on)];
+		}
+
 		fields.push({
 			fieldtype: "Section Break",
-			depends_on: "eval:doc.enter_manually !== 1 || doc.entries?.length > 0",
+			depends_on: entries_depends_on,
 		});
 
 		fields.push({
 			fieldname: "entries",
 			fieldtype: "Table",
 			allow_bulk_edit: true,
-			depends_on: "eval:doc.enter_manually !== 1 || doc.entries?.length > 0",
+			depends_on: entries_depends_on,
 			data: [],
 			fields: this.get_dialog_table_fields(),
 		});
@@ -323,29 +354,6 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 		}
 	}
 
-	create_serial_nos() {
-		let { upload_serial_nos } = this.dialog.get_values();
-
-		if (!upload_serial_nos) {
-			frappe.throw(__("Please enter Serial Nos"));
-		}
-
-		frappe.call({
-			method: "erpnext.stock.doctype.serial_and_batch_bundle.serial_and_batch_bundle.create_serial_nos",
-			args: {
-				item_code: this.item.item_code,
-				serial_nos: upload_serial_nos,
-			},
-			callback: (r) => {
-				if (r.message) {
-					this.dialog.fields_dict.entries.df.data = [];
-					this.set_data(r.message);
-					this.update_bundle_entries();
-				}
-			},
-		});
-	}
-
 	download_csv_file() {
 		let csvFileData = ["Serial No"];
 
@@ -355,7 +363,7 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 			csvFileData = ["Batch No", "Quantity"];
 		}
 
-		const method = `/api/method/erpnext.stock.doctype.serial_and_batch_bundle.serial_and_batch_bundle.download_blank_csv_template?content=${encodeURIComponent(
+		const method = `/api/method/erpnext.stock.doctype.serial_and_batch_bundle.csv_import.download_blank_csv_template?content=${encodeURIComponent(
 			JSON.stringify(csvFileData)
 		)}`;
 		const w = window.open(frappe.urllib.get_full_url(method));
@@ -364,23 +372,30 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 		}
 	}
 
-	upload_csv_file() {
+	async upload_csv_file() {
 		const file_path = this.dialog.get_value("attach_serial_batch_csv");
+		const [serials, batches] = file_path
+			? await frappe.xcall(
+					"erpnext.stock.doctype.serial_and_batch_bundle.csv_import.read_serial_batch_csv",
+					{ file_path },
+					"GET"
+			  )
+			: [[], []];
+		if (file_path !== this.dialog.get_value("attach_serial_batch_csv")) return;
 
-		frappe.call({
-			method: "erpnext.stock.doctype.serial_and_batch_bundle.serial_and_batch_bundle.upload_csv_file",
-			args: {
-				item_code: this.item.item_code,
-				file_path: file_path,
-			},
-			callback: (r) => {
-				if (r.message.serial_nos && r.message.serial_nos.length) {
-					this.set_data(r.message.serial_nos);
-				} else if (r.message.batch_nos && r.message.batch_nos.length) {
-					this.set_data(r.message.batch_nos);
-				}
-			},
-		});
+		const table = this.dialog.fields_dict.entries;
+		const rows = serials.length ? serials : batches;
+		table.df.data = [
+			...table.df.data.filter((row) => !row.from_csv),
+			...rows.map((row) => ({
+				serial_number: row.serial_no,
+				batch_number: row.batch_no,
+				qty: Math.abs(flt(row.qty)),
+				from_csv: true,
+			})),
+		];
+		table.grid.refresh();
+		this.dialog.refresh_dependency();
 	}
 
 	get_filter_fields() {
@@ -416,6 +431,7 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 		let warehouse = this.item.s_warehouse || this.item.t_warehouse || this.item.warehouse;
 		frappe.call({
 			method: "erpnext.stock.doctype.batch.batch.get_batch_qty",
+			type: "GET",
 			args: {
 				batch_no: batch_no,
 				warehouse: warehouse,
@@ -442,6 +458,11 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 				fieldname: "serial_no",
 				label: __("Serial No"),
 				in_list_view: 1,
+				formatter: (value, df, options, doc) =>
+					this.format_number(value, df, options, doc, "serial_number"),
+				change() {
+					if (this.doc.serial_no) delete this.doc.serial_number;
+				},
 				get_query: () => {
 					return {
 						filters: this.get_serial_no_filters(),
@@ -459,6 +480,8 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 					fieldname: "batch_no",
 					label: __("Batch No"),
 					in_list_view: 1,
+					formatter: (value, df, options, doc) =>
+						this.format_number(value, df, options, doc, "batch_number"),
 					get_route_options_for_new_doc: () => {
 						return {
 							item: this.item.item_code,
@@ -466,6 +489,7 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 					},
 					change() {
 						let doc = this.doc;
+						if (doc.batch_no) delete doc.batch_number;
 						if (!doc.qty && me.item.type_of_transaction === "Outward") {
 							me.get_batch_qty(doc.batch_no, (qty) => {
 								doc.qty = qty;
@@ -473,33 +497,7 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 							});
 						}
 					},
-					get_query: () => {
-						let is_inward = false;
-						if (
-							(["Purchase Receipt", "Purchase Invoice"].includes(this.frm.doc.doctype) &&
-								!this.frm.doc.is_return) ||
-							(this.frm.doc.doctype === "Stock Entry" &&
-								(this.frm.doc.purpose === "Material Receipt" ||
-									(this.frm.doc.purpose === "Manufacture" && this.item.is_finished_item)))
-						) {
-							is_inward = true;
-						}
-
-						let include_expired_batches = me.include_expired_batches();
-
-						return {
-							query: "erpnext.controllers.queries.get_batch_no",
-							filters: {
-								item_code: this.item.item_code,
-								warehouse:
-									this.item.s_warehouse || this.item.t_warehouse || this.item.warehouse,
-								is_inward: is_inward,
-								posting_date: this.frm.doc.posting_date,
-								posting_time: this.frm.doc.posting_time,
-								include_expired_batches: include_expired_batches,
-							},
-						};
-					},
+					get_query: () => this.get_batch_query(),
 				},
 			];
 
@@ -525,6 +523,166 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 		return fields;
 	}
 
+	format_number(value, df, options, doc, number_field) {
+		return value
+			? frappe.form.formatters.Link(value, df, options, doc)
+			: frappe.utils.escape_html(doc?.[number_field] || "");
+	}
+
+	get_batch_query() {
+		let is_inward = false;
+		if (
+			(["Purchase Receipt", "Purchase Invoice"].includes(this.frm.doc.doctype) &&
+				!this.frm.doc.is_return) ||
+			(this.frm.doc.doctype === "Stock Entry" && !this.item.s_warehouse)
+		) {
+			is_inward = true;
+		}
+
+		return {
+			query: "erpnext.controllers.queries.get_batch_no",
+			filters: {
+				item_code: this.item.item_code,
+				warehouse: this.item.s_warehouse || this.item.t_warehouse || this.item.warehouse,
+				is_inward: is_inward,
+				posting_date: this.frm.doc.posting_date,
+				posting_time: this.frm.doc.posting_time,
+				include_expired_batches: this.include_expired_batches(),
+			},
+		};
+	}
+
+	can_bulk_assign_batch() {
+		// outgoing serial nos already belong to a batch
+		return (
+			this.item.has_serial_no && this.item.has_batch_no && this.item?.type_of_transaction !== "Outward"
+		);
+	}
+
+	get_bulk_batch_fields(depends_on) {
+		return [
+			{
+				fieldtype: "Section Break",
+				label: __("Assign Batch to Serial Nos"),
+				depends_on,
+			},
+			{
+				fieldtype: "Link",
+				options: "Batch",
+				fieldname: "bulk_batch_no",
+				label: __("Batch No"),
+				get_route_options_for_new_doc: () => {
+					return {
+						item: this.item.item_code,
+					};
+				},
+				get_query: () => this.get_batch_query(),
+			},
+			{
+				fieldtype: "Column Break",
+			},
+			{
+				fieldtype: "Data",
+				fieldname: "bulk_serial_no_range",
+				label: __("Serial No Range"),
+				description: __(
+					'"SN-01::10" for "SN-01" to "SN-10". Leave empty for the selected rows, or all rows.'
+				),
+			},
+			{
+				fieldtype: "Column Break",
+			},
+			{
+				fieldtype: "Button",
+				fieldname: "apply_batch_to_rows",
+				label: __("Apply Batch to Rows"),
+				click: () => this.apply_batch_to_rows(),
+			},
+		];
+	}
+
+	get_serial_number(row) {
+		// Serial No names can be hashes: return the number the user sees
+		if (row.serial_no) {
+			return frappe.utils.get_link_title("Serial No", row.serial_no) || row.serial_no;
+		}
+		return row.serial_number || "";
+	}
+
+	get_rows_in_range(data, range) {
+		// a single serial no is also accepted
+		const serial_nos = range.includes("::")
+			? erpnext.stock.utils.get_serial_range(range, "::") || []
+			: [range];
+		const in_range = new Set(serial_nos.map((serial_no) => serial_no.toLowerCase()));
+		return data.filter((row) => in_range.has(this.get_serial_number(row).toLowerCase()));
+	}
+
+	get_rows_for_batch() {
+		const data = this.dialog.fields_dict.entries.df.data;
+		const range = (this.dialog.get_value("bulk_serial_no_range") || "").trim();
+
+		if (range) {
+			const rows = this.get_rows_in_range(data, range);
+			if (!rows.length) {
+				frappe.throw(
+					__("No Serial Nos in the table match {0}.", [frappe.utils.escape_html(range).bold()])
+				);
+			}
+			return rows;
+		}
+
+		const selected = this.dialog.fields_dict.entries.grid.get_selected_children();
+		return selected.length ? selected : data;
+	}
+
+	stage_serial_nos(serial_nos) {
+		// show the serial nos as rows, so that batches can be assigned before saving
+		const table = this.dialog.fields_dict.entries;
+		table.df.data = serial_nos.map((serial_number) => ({ serial_number, qty: 1 }));
+		table.grid.refresh();
+		this.dialog.set_value("enter_manually", 0);
+		// the rows hold the serial nos now
+		this.dialog.set_value("serial_no_range", "");
+		this.dialog.set_value("upload_serial_nos", "");
+
+		frappe.show_alert({
+			message: __("Serial Nos added. Assign a Batch No to the rows if needed, then click {0}.", [
+				this.dialog.primary_action_label,
+			]),
+			indicator: "blue",
+		});
+	}
+
+	apply_batch_to_rows() {
+		const batch_no = this.dialog.get_value("bulk_batch_no");
+		if (!batch_no) {
+			frappe.throw(__("Please select a Batch No"));
+		}
+
+		const rows = this.get_rows_for_batch();
+		if (!rows.length) {
+			frappe.throw(__("Please add at least one Serial No"));
+		}
+
+		rows.forEach((row) => {
+			row.batch_no = batch_no;
+			// as on the row: a selected batch replaces a typed batch number
+			delete row.batch_number;
+		});
+
+		this.dialog.fields_dict.entries.grid.refresh();
+
+		const batch_number = frappe.utils.get_link_title("Batch", batch_no) || batch_no;
+		frappe.show_alert({
+			message: __("Batch {0} applied to {1} row(s)", [
+				frappe.utils.escape_html(batch_number).bold(),
+				rows.length,
+			]),
+			indicator: "green",
+		});
+	}
+
 	include_expired_batches() {
 		return (
 			this.frm.doc.doctype === "Stock Reconciliation" ||
@@ -536,15 +694,15 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 	get_auto_data() {
 		let { qty, based_on } = this.dialog.get_values();
 
-		if (this.item.serial_and_batch_bundle || this.item.rejected_serial_and_batch_bundle) {
-			if (this.qty && qty === Math.abs(this.qty)) {
-				return;
-			}
-		}
-
-		if (this.item.serial_no || this.item.batch_no) {
+		// opening the dialog sets these fields; keep the rows it opens with until one of them changes
+		const is_unchanged =
+			qty === this.qty &&
+			(this.dialog.get_value("warehouse") || this.warehouse) === this.warehouse &&
+			(based_on || this.based_on) === this.based_on;
+		if (this.keep_initial_rows && is_unchanged) {
 			return;
 		}
+		this.keep_initial_rows = false;
 
 		if (!based_on) {
 			based_on = this.based_on;
@@ -557,7 +715,8 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 
 		if (qty) {
 			frappe.call({
-				method: "erpnext.stock.doctype.serial_and_batch_bundle.serial_and_batch_bundle.get_auto_data",
+				method: "erpnext.stock.doctype.serial_and_batch_bundle.api.get_auto_data",
+				type: "GET",
 				args: {
 					item_code: this.item.item_code,
 					warehouse: warehouse,
@@ -569,107 +728,128 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 					posting_time: this.frm.doc.posting_time,
 					scio_detail: this.item.scio_detail,
 				},
-				callback: (r) => {
+				callback: async (r) => {
 					if (r.message) {
-						this.dialog.fields_dict.entries.df.data = r.message;
-						this.dialog.fields_dict.entries.grid.refresh();
+						await erpnext.utils.load_serial_batch_titles(this.item.item_code, r.message);
+						const table = this.dialog.fields_dict.entries;
+						table.df.data = [
+							...r.message,
+							...table.df.data.filter(
+								(row) =>
+									(row.serial_number || row.batch_number || row.from_csv) &&
+									!row.from_item_row
+							),
+						];
+						table.grid.refresh();
 					}
 				},
 			});
 		}
 	}
 
-	scan_barcode_data() {
-		const { scan_serial_no, scan_batch_no } = this.dialog.get_values();
+	async scan_barcode_data() {
+		const doctype = this.item.has_serial_no ? "Serial No" : "Batch";
+		const scan_field = this.item.has_serial_no ? "scan_serial_no" : "scan_batch_no";
+		const number = this.dialog.get_value(scan_field)?.trim();
+		if (!number) return;
 
+		this.dialog.set_value(scan_field, "");
 		this.dialog.set_value("enter_manually", 0);
-
-		if (scan_serial_no || scan_batch_no) {
-			frappe.call({
-				method: "erpnext.stock.doctype.serial_and_batch_bundle.serial_and_batch_bundle.is_serial_batch_no_exists",
-				args: {
-					item_code: this.item.item_code,
-					type_of_transaction: this.item.type_of_transaction,
-					serial_no: scan_serial_no,
-					batch_no: scan_batch_no,
-				},
-				callback: (r) => {
-					this.update_serial_batch_no();
-				},
-			});
+		this.pending_scans = (this.pending_scans || 0) + 1;
+		this.dialog.get_primary_btn().prop("disabled", true);
+		try {
+			const record = await frappe.xcall(
+				"erpnext.stock.doctype.serial_and_batch_bundle.api.get_serial_batch_scan",
+				{ item_code: this.item.item_code, number, doctype },
+				"GET"
+			);
+			if (!record.name && this.item.type_of_transaction === "Outward") {
+				frappe.throw(
+					__("{0} {1} does not exist for Item {2}", [
+						__(doctype),
+						frappe.utils.escape_html(number),
+						frappe.utils.escape_html(this.item.item_code),
+					])
+				);
+			}
+			if (record.name) {
+				frappe.utils.add_link_title(doctype, record.name, record.serial_no || record.batch_id);
+			}
+			if (record.batch_no && !frappe.utils.get_link_title("Batch", record.batch_no)) {
+				await frappe.utils.fetch_link_title("Batch", record.batch_no);
+			}
+			this.update_serial_batch_no(number, record);
+		} finally {
+			this.pending_scans -= 1;
+			this.dialog.get_primary_btn().prop("disabled", this.pending_scans > 0);
 		}
 	}
 
-	update_serial_batch_no() {
-		const { scan_serial_no, scan_batch_no } = this.dialog.get_values();
+	update_serial_batch_no(number, record) {
+		const fieldname = this.item.has_serial_no ? "serial_no" : "batch_no";
+		const number_field = this.item.has_serial_no ? "serial_number" : "batch_number";
+		const entries = this.dialog.fields_dict.entries;
+		const known_numbers = [number, record.serial_no, record.batch_id]
+			.filter(Boolean)
+			.map((value) => value.toLowerCase());
+		const existing_row = entries.df.data.find(
+			(row) =>
+				(record.name && row[fieldname] === record.name) ||
+				known_numbers.includes(row[number_field]?.trim().toLowerCase())
+		);
 
-		if (scan_serial_no) {
-			let existing_row = this.dialog.fields_dict.entries.df.data.filter((d) => {
-				if (d.serial_no === scan_serial_no) {
-					return d;
-				}
-			});
-
-			if (existing_row?.length) {
-				frappe.throw(__("Serial No {0} already exists", [scan_serial_no]));
-			}
-
-			if (!this.item.has_batch_no) {
-				this.dialog.fields_dict.entries.df.data.push({
-					serial_no: scan_serial_no,
+		if (existing_row) {
+			if (this.item.has_serial_no) {
+				frappe.show_alert({
+					message: __("Serial No {0} already added", [frappe.utils.escape_html(number)]),
+					indicator: "orange",
 				});
-
-				this.dialog.fields_dict.scan_serial_no.set_value("");
 			} else {
-				frappe.call({
-					method: "erpnext.stock.doctype.serial_and_batch_bundle.serial_and_batch_bundle.get_batch_no_from_serial_no",
-					args: {
-						serial_no: scan_serial_no,
-					},
-					callback: (r) => {
-						this.dialog.fields_dict.entries.df.data.push({
-							serial_no: scan_serial_no,
-							batch_no: r.message,
-						});
-
-						this.dialog.fields_dict.scan_serial_no.set_value("");
-						this.dialog.fields_dict.entries.grid.refresh();
-					},
-				});
+				existing_row.qty = flt(existing_row.qty) + 1;
 			}
-		} else if (scan_batch_no) {
-			let existing_row = this.dialog.fields_dict.entries.df.data.filter((d) => {
-				if (d.batch_no === scan_batch_no) {
-					return d;
-				}
-			});
-
-			if (existing_row?.length) {
-				existing_row[0].qty += 1;
-			} else {
-				this.dialog.fields_dict.entries.df.data.push({
-					batch_no: scan_batch_no,
-					qty: 1,
-				});
-			}
-
-			this.dialog.fields_dict.scan_batch_no.set_value("");
+		} else if (record.name) {
+			entries.df.data.push({ batch_no: record.batch_no, [fieldname]: record.name, qty: 1 });
+		} else {
+			entries.df.data.push({ [number_field]: number, qty: 1 });
 		}
 
-		this.dialog.fields_dict.entries.grid.refresh();
+		entries.grid.refresh();
+		this.dialog.refresh_dependency();
 	}
 
 	update_bundle_entries() {
-		let entries = this.dialog.get_values().entries;
+		if (this.pending_scans) {
+			frappe.throw(__("Please wait for barcode scanning to finish"));
+		}
+		const rows = this.dialog.get_values().entries || [];
+		const entries = rows.filter((row) => !row.serial_number && !row.batch_number);
+		let csv_entries = rows
+			.filter((row) => row.serial_number || row.batch_number)
+			.map((row) => ({
+				serial_no_id: row.serial_no,
+				batch_no_id: row.batch_no,
+				serial_no: row.serial_number,
+				batch_no: row.batch_number,
+				qty: row.qty,
+			}));
 		let warehouse = this.dialog.get_value("warehouse");
 		let upload_serial_nos = this.dialog.get_value("upload_serial_nos");
 
-		if (!entries?.length && upload_serial_nos) {
-			this.create_serial_nos();
-			return;
+		if (!entries.length && !csv_entries.length && upload_serial_nos) {
+			const serial_nos = upload_serial_nos
+				.split(/[\n,]+/)
+				.map((number) => number.trim())
+				.filter(Boolean);
+
+			if (serial_nos.length && this.can_bulk_assign_batch()) {
+				this.stage_serial_nos(serial_nos);
+				return;
+			}
+
+			csv_entries = serial_nos.map((serial_no) => ({ serial_no, qty: 1 }));
 		}
 
-		if ((entries && !entries.length) || !entries) {
+		if (!entries.length && !csv_entries.length) {
 			frappe.throw(__("Please add at least one Serial No / Batch No"));
 		}
 
@@ -681,16 +861,15 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 			frappe.throw(__("Rejected Warehouse and Accepted Warehouse cannot be the same."));
 		}
 
-		let qty_to_fetch = flt(this.dialog.get_value("qty"));
-		let total_qty = entries.reduce((total, row) => total + (flt(row.qty) || 1.0), 0);
+		let total_qty = [...entries, ...csv_entries].reduce((total, row) => total + (flt(row.qty) || 1.0), 0);
 
-		if (flt(total_qty, 6) !== flt(qty_to_fetch, 6)) {
+		if (flt(total_qty, 6) !== flt(this.qty, 6)) {
 			const confirm_dialog = frappe.confirm(
 				__(
-					"<strong>Total qty</strong> of the rows (<strong>{0}</strong>) does not match the <strong>Qty to Fetch</strong> (<strong>{1}</strong>). Qty of the item will be changed to <strong>{0}</strong>. Are you sure want to proceed?",
-					[format_number(total_qty), format_number(qty_to_fetch)]
+					"<strong>Total qty</strong> of the rows (<strong>{0}</strong>) does not match the <strong>Item Qty</strong> (<strong>{1}</strong>). Qty of the item will be changed to <strong>{0}</strong>. Are you sure want to proceed?",
+					[format_number(total_qty), format_number(this.qty)]
 				),
-				() => this.create_bundle_entries(entries, warehouse)
+				() => this.create_bundle_entries(entries, warehouse, csv_entries)
 			);
 			confirm_dialog.indicator = "blue";
 			confirm_dialog.set_indicator();
@@ -698,15 +877,16 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 			return;
 		}
 
-		this.create_bundle_entries(entries, warehouse);
+		this.create_bundle_entries(entries, warehouse, csv_entries);
 	}
 
-	create_bundle_entries(entries, warehouse) {
+	create_bundle_entries(entries, warehouse, csv_entries = []) {
 		frappe
 			.call({
-				method: "erpnext.stock.doctype.serial_and_batch_bundle.serial_and_batch_bundle.add_serial_batch_ledgers",
+				method: "erpnext.stock.doctype.serial_and_batch_bundle.api.add_serial_batch_ledgers",
 				args: {
 					entries: entries,
+					csv_entries: csv_entries,
 					child_row: this.item,
 					doc: this.frm.doc,
 					warehouse: warehouse,
@@ -714,6 +894,7 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 			})
 			.then((r) => {
 				frappe.run_serially([
+					() => this.clear_transaction_fields(),
 					() => {
 						this.callback && this.callback(r.message);
 					},
@@ -721,6 +902,14 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 					() => this.dialog.hide(),
 				]);
 			});
+	}
+
+	clear_transaction_fields() {
+		const values = {};
+		if (this.item[this.serial_field]) values[this.serial_field] = "";
+		const other_serial_field = this.item.is_rejected ? "serial_no" : "rejected_serial_no";
+		if (this.item.batch_no && !this.item[other_serial_field]) values.batch_no = "";
+		return frappe.model.set_value(this.item.doctype, this.item.name, values);
 	}
 
 	edit_full_form() {
@@ -752,11 +941,22 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 			: this.item.warehouse || this.item.t_warehouse;
 	}
 
+	has_initial_rows() {
+		return Boolean(
+			this.bundle ||
+				this.item[this.serial_field] ||
+				this.item.batch_no ||
+				(this.frm.doc.is_return && this.frm.doc.return_against)
+		);
+	}
+
 	render_data() {
+		if (!this.bundle && (this.item[this.serial_field] || this.item.batch_no)) return;
+
 		if (this.bundle || (this.frm.doc.is_return && this.frm.doc.return_against)) {
 			frappe
 				.call({
-					method: "erpnext.stock.doctype.serial_and_batch_bundle.serial_and_batch_bundle.get_serial_batch_ledgers",
+					method: "erpnext.stock.doctype.serial_and_batch_bundle.api.get_serial_batch_ledgers",
 					args: {
 						item_code: this.item.item_code,
 						name: this.bundle,
@@ -764,8 +964,9 @@ erpnext.SerialBatchPackageSelector = class SerialNoBatchBundleUpdate {
 						child_row: this.frm.doc.is_return ? this.item : "",
 					},
 				})
-				.then((r) => {
+				.then(async (r) => {
 					if (r.message) {
+						await erpnext.utils.load_serial_batch_titles(this.item.item_code, r.message);
 						this.set_data(r.message);
 					}
 				});

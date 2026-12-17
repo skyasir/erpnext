@@ -8,16 +8,14 @@ from frappe.contacts.doctype.contact.contact import get_full_name
 from frappe.core.doctype.communication.email import make
 from frappe.desk.form.load import get_attachments
 from frappe.model.document import Document
-from frappe.query_builder import Order
-from frappe.utils import get_url
+from frappe.utils import get_mail_sender, get_url, get_user_by_email
+from frappe.utils.html_utils import sanitize_html
 from frappe.utils.print_format import download_pdf
 from frappe.utils.user import get_user_fullname
 
-from erpnext.accounts.party import validate_party_frozen_disabled
+from erpnext.accounts.party import get_default_contact, validate_party_frozen_disabled
 from erpnext.buying.utils import validate_for_items
 from erpnext.controllers.buying_controller import BuyingController
-
-STANDARD_USERS = ("Guest", "Administrator")
 
 
 class RequestforQuotation(BuyingController):
@@ -74,21 +72,32 @@ class RequestforQuotation(BuyingController):
 
 	def validate(self):
 		self.validate_duplicate_supplier()
+		self.ensure_supplier_is_not_blocked()
 		self.validate_supplier_list()
 		super().validate_qty_is_not_zero()
 		validate_for_items(self)
+		self.set_missing_item_names()
 		super().set_qty_as_per_stock_uom()
-		self.update_email_id()
+		self.validate_uom_is_integer("uom", "qty")
+		self.validate_uom_is_integer("stock_uom", "stock_qty")
+		self.set_contact_and_email_id()
+		self.validate_with_previous_doc()
 
 		if self.docstatus < 1:
 			# after amend and save, status still shows as cancelled, until submit
 			self.db_set("status", "Draft")
+
+	def set_missing_item_names(self):
+		for row in self.items:
+			if row.item_code and not row.item_name:
+				row.item_name = frappe.get_cached_value("Item", row.item_code, "item_name")
 
 	def set_has_unit_price_items(self):
 		"""
 		If permitted in settings and any item has 0 qty, the RFQ has unit price items.
 		"""
 		if not frappe.db.get_single_value("Buying Settings", "allow_zero_qty_in_request_for_quotation"):
+			self.has_unit_price_items = 0
 			return
 
 		self.has_unit_price_items = any(
@@ -116,6 +125,22 @@ class RequestforQuotation(BuyingController):
 			if not self.subject:
 				self.subject = data.subject
 
+	def validate_with_previous_doc(self):
+		super().validate_with_previous_doc(
+			{
+				"Material Request": {
+					"ref_dn_field": "material_request",
+					"compare_fields": [["company", "="]],
+				},
+				"Material Request Item": {
+					"ref_dn_field": "material_request_item",
+					"compare_fields": [["item_code", "="], ["uom", "="]],
+					"is_child_table": True,
+					"allow_duplicate_prev_row_id": True,
+				},
+			}
+		)
+
 	def validate_duplicate_supplier(self):
 		supplier_list = [d.supplier for d in self.suppliers]
 		if len(supplier_list) != len(set(supplier_list)):
@@ -127,7 +152,7 @@ class RequestforQuotation(BuyingController):
 
 			prevent_rfqs = frappe.db.get_value("Supplier", d.supplier, "prevent_rfqs")
 			if prevent_rfqs:
-				standing = frappe.db.get_value("Supplier Scorecard", d.supplier, "status")
+				standing = frappe.db.get_value("Supplier Scorecard", {"supplier": d.supplier}, "status")
 				frappe.throw(
 					_("RFQs are not allowed for {0} due to a scorecard standing of {1}").format(
 						d.supplier, standing
@@ -135,7 +160,7 @@ class RequestforQuotation(BuyingController):
 				)
 			warn_rfqs = frappe.db.get_value("Supplier", d.supplier, "warn_rfqs")
 			if warn_rfqs:
-				standing = frappe.db.get_value("Supplier Scorecard", d.supplier, "status")
+				standing = frappe.db.get_value("Supplier Scorecard", {"supplier": d.supplier}, "status")
 				frappe.msgprint(
 					_(
 						"{0} currently has a {1} Supplier Scorecard standing, and RFQs to this supplier should be issued with caution."
@@ -144,10 +169,25 @@ class RequestforQuotation(BuyingController):
 					indicator="orange",
 				)
 
-	def update_email_id(self):
+	def set_contact_and_email_id(self):
 		for rfq_supplier in self.suppliers:
-			if not rfq_supplier.email_id:
-				rfq_supplier.email_id = frappe.db.get_value("Contact", rfq_supplier.contact, "email_id")
+			self.clear_previous_supplier_contact(rfq_supplier)
+			if rfq_supplier.email_id:
+				continue
+			# as the form does, so the supplier gets the RFQ email
+			if not rfq_supplier.contact:
+				rfq_supplier.contact = get_default_contact("Supplier", rfq_supplier.supplier)
+			rfq_supplier.email_id = frappe.db.get_value("Contact", rfq_supplier.contact, "email_id")
+
+	def clear_previous_supplier_contact(self, rfq_supplier):
+		"""Clear the contact and email left from the row's previous supplier."""
+		if not rfq_supplier.has_value_changed("supplier"):
+			return
+		# email_id is fetched from an unchanged contact before validate, so it was not sent
+		if rfq_supplier.contact and not rfq_supplier.has_value_changed("contact"):
+			rfq_supplier.contact = rfq_supplier.email_id = None
+		elif not rfq_supplier.has_value_changed("email_id"):
+			rfq_supplier.email_id = None
 
 	def validate_email_id(self, args):
 		if not args.email_id:
@@ -185,6 +225,7 @@ class RequestforQuotation(BuyingController):
 		self.validate_email_id(rfq_supplier)
 
 		message = self.supplier_rfq_mail(rfq_supplier, "", self.get_link(), True)
+		message["message"] = sanitize_html(message["message"])
 
 		return message
 
@@ -205,28 +246,22 @@ class RequestforQuotation(BuyingController):
 				rfq_supplier.save()
 
 	def get_link(self):
-		# RFQ link for supplier portal
-		route = frappe.db.get_value(
-			"Portal Menu Item", {"reference_doctype": "Request for Quotation"}, ["route"]
-		)
-		if not route:
-			frappe.throw(_("Please add Request for Quotation to the sidebar in Portal Settings."))
-
-		return get_url(f"{route}/{self.name}")
+		return get_url(f"/rfq/{self.name}")
 
 	def update_supplier_part_no(self, supplier):
 		self.vendor = supplier
+		part_nos = get_supplier_part_nos([item.item_code for item in self.items], supplier)
 		for item in self.items:
-			item.supplier_part_no = frappe.db.get_value(
-				"Item Supplier", {"parent": item.item_code, "supplier": supplier}, "supplier_part_no"
-			)
+			item.supplier_part_no = part_nos.get(item.item_code)
 
 	def update_supplier_contact(self, rfq_supplier, link):
 		"""Create a new user for the supplier if not set in contact"""
 		update_password_link, contact = "", ""
 
-		if frappe.db.exists("User", rfq_supplier.email_id):
-			user = frappe.get_doc("User", rfq_supplier.email_id)
+		if user := get_user_by_email(rfq_supplier.email_id):
+			user = frappe.get_doc("User", user)
+			if not can_link_portal_user(user, rfq_supplier.supplier):
+				return update_password_link, contact
 		else:
 			user, update_password_link = self.create_user(rfq_supplier, link)
 
@@ -242,10 +277,10 @@ class RequestforQuotation(BuyingController):
 			contact = frappe.new_doc("Contact")
 			contact.first_name = rfq_supplier.supplier_name or rfq_supplier.supplier
 			contact.append("links", {"link_doctype": "Supplier", "link_name": rfq_supplier.supplier})
-			contact.append("email_ids", {"email_id": user.name, "is_primary": 1})
+			contact.append("email_ids", {"email_id": user.email, "is_primary": 1})
 
 		if not contact.email_id and not contact.user:
-			contact.email_id = user.name
+			contact.email_id = user.email
 			contact.user = user.name
 
 		contact.save(ignore_permissions=True)
@@ -259,7 +294,7 @@ class RequestforQuotation(BuyingController):
 
 	def update_user_in_supplier(self, supplier, user):
 		"""Update user in Supplier."""
-		if not frappe.db.exists("Portal User", {"parent": supplier, "user": user}):
+		if not frappe.db.exists("Portal User", {"parenttype": "Supplier", "parent": supplier, "user": user}):
 			supplier_doc = frappe.get_doc("Supplier", supplier)
 			supplier_doc.append(
 				"portal_users",
@@ -286,17 +321,17 @@ class RequestforQuotation(BuyingController):
 		user = frappe.get_doc(
 			{
 				"doctype": "User",
-				"send_welcome_email": 0,
+				"send_welcome_email": 1,
 				"email": rfq_supplier.email_id,
 				"first_name": contact_name or rfq_supplier.supplier_name or rfq_supplier.supplier,
 				"user_type": "Website User",
 				"redirect_url": link,
+				"roles": [{"role": "Supplier"}],
 			}
 		)
 		user.save(ignore_permissions=True)
-		update_password_link = user._reset_password()
 
-		return user, update_password_link
+		return user, get_url("/login#forgot")
 
 	def supplier_rfq_mail(self, data, update_password_link, rfq_link, preview=False):
 		full_name = get_user_fullname(frappe.session["user"])
@@ -323,7 +358,7 @@ class RequestforQuotation(BuyingController):
 		if fixed_procurement_email:
 			sender = frappe.db.get_value("Email Account", fixed_procurement_email, "email_id")
 		else:
-			sender = frappe.session.user not in STANDARD_USERS and frappe.session.user or None
+			sender = get_mail_sender()
 
 		message_template = self.mfs_html if self.use_html else self.message_for_supplier
 		# nosemgrep: frappe-semgrep-rules.rules.security.frappe-ssti
@@ -412,21 +447,20 @@ class RequestforQuotation(BuyingController):
 				supplier.quote_status = quote_status
 
 
-@frappe.whitelist()
+def can_link_portal_user(user, supplier):
+	"""Only a Website User that is no other party's portal user may become the supplier's portal user."""
+	if user.user_type != "Website User":
+		return False
+
+	parties = frappe.get_all("Portal User", {"user": user.name}, ["parenttype", "parent"])
+	return all(party.parenttype == "Supplier" and party.parent == supplier for party in parties)
+
+
+@frappe.whitelist(methods=["POST"])
 def send_supplier_emails(rfq_name: str):
-	check_portal_enabled("Request for Quotation")
-	rfq = frappe.get_doc("Request for Quotation", rfq_name)
+	rfq = frappe.get_doc("Request for Quotation", rfq_name, check_permission="write")
 	if rfq.docstatus == 1:
 		rfq.send_to_supplier()
-
-
-def check_portal_enabled(reference_doctype):
-	if not frappe.db.get_value("Portal Menu Item", {"reference_doctype": reference_doctype}, "enabled"):
-		frappe.throw(
-			_(
-				"Access to Request for Quotation from the portal is disabled. To allow access, enable it in Portal Settings."
-			)
-		)
 
 
 def get_list_context(context=None):
@@ -439,10 +473,23 @@ def get_list_context(context=None):
 			"show_search": True,
 			"no_breadcrumbs": True,
 			"title": _("Request for Quotation"),
-			"list_template": "templates/includes/list/list.html",
 		}
 	)
 	return list_context
+
+
+def get_supplier_part_nos(item_codes, supplier):
+	"""Map each item code to the supplier's part number."""
+	part_nos = {}
+	for row in frappe.get_all(
+		"Item Supplier",
+		filters={"parent": ["in", item_codes], "supplier": supplier},
+		fields=["parent", "supplier_part_no"],
+		order_by="creation",
+	):
+		part_nos.setdefault(row.parent, row.supplier_part_no)
+
+	return part_nos
 
 
 @frappe.whitelist()
@@ -481,32 +528,34 @@ def get_supplier_tag():
 def get_rfq_containing_supplier(
 	doctype: str | None, txt: str, searchfield: str | None, start: int, page_len: int, filters: dict
 ):
-	rfq = frappe.qb.DocType("Request for Quotation")
-	rfq_supplier = frappe.qb.DocType("Request for Quotation Supplier")
+	rfq_filters = [
+		["docstatus", "=", 1],
+		["company", "=", filters.get("company")],
+	]
 
-	query = (
-		frappe.qb.from_(rfq)
-		.from_(rfq_supplier)
-		.select(rfq.name)
-		.distinct()
-		.select(rfq.transaction_date, rfq.company)
-		.where(
-			(rfq.name == rfq_supplier.parent)
-			& (rfq_supplier.supplier == filters.get("supplier"))
-			& (rfq.docstatus == 1)
-			& (rfq.company == filters.get("company"))
+	if frappe.has_permission("Request for Quotation", "read"):
+		rfq_filters.append(["Request for Quotation Supplier", "supplier", "=", filters.get("supplier")])
+	else:
+		parents = frappe.get_all(
+			"Request for Quotation Supplier",
+			filters={"supplier": filters.get("supplier"), "parenttype": "Request for Quotation"},
+			pluck="parent",
+			distinct=True,
 		)
-		.orderby(rfq.transaction_date, order=Order.asc)
-		.limit(page_len)
-		.offset(start)
-	)
+		rfq_filters.append(["name", "in", parents or [""]])
 
 	if txt:
-		query = query.where(rfq.name.like(f"%%{txt}%%"))
+		rfq_filters.append(["name", "like", f"%{txt}%"])
 
 	if filters.get("transaction_date"):
-		query = query.where(rfq.transaction_date == filters.get("transaction_date"))
+		rfq_filters.append(["transaction_date", "=", filters.get("transaction_date")])
 
-	rfq_data = query.run(as_dict=1)
-
-	return rfq_data
+	return frappe.get_list(
+		"Request for Quotation",
+		filters=rfq_filters,
+		fields=["name", "transaction_date", "company"],
+		group_by="name",
+		order_by="transaction_date asc",
+		limit_start=start,
+		limit_page_length=page_len,
+	)

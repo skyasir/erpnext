@@ -8,13 +8,18 @@ import frappe
 from frappe import _
 from frappe.core.doctype.role.role import get_users
 from frappe.model.document import Document
-from frappe.query_builder.functions import Max, Sum
-from frappe.utils import add_days, cint, flt, formatdate, get_datetime, getdate
+from frappe.model.naming import make_autoname
+from frappe.query_builder.functions import Max, Min, Sum
+from frappe.utils import add_days, cint, flt, formatdate, get_datetime, get_user_display_id, getdate
 
 from erpnext.accounts.utils import get_fiscal_year
 from erpnext.controllers.item_variant import ItemTemplateCannotHaveStock
 from erpnext.stock.doctype.inventory_dimension.inventory_dimension import get_inventory_dimensions
-from erpnext.stock.serial_batch_bundle import SerialBatchBundle
+from erpnext.stock.doctype.serial_no.serial_no import get_serial_nos as get_parsed_serial_nos
+from erpnext.stock.serial_batch_bundle import SerialBatchBundle, get_serial_nos
+from erpnext.stock.serial_batch_bundle.availability.serial_nos import get_legacy_serial_no_condition
+from erpnext.stock.serial_batch_identity import SerialBatchIdentity
+from erpnext.stock.valuation_adjustment import validate_no_later_adjustment_entry
 
 
 class StockFreezeError(frappe.ValidationError):
@@ -26,6 +31,10 @@ class BackDatedStockTransaction(frappe.ValidationError):
 
 
 class InventoryDimensionNegativeStockError(frappe.ValidationError):
+	pass
+
+
+class SerialNoInventoryDimensionError(frappe.ValidationError):
 	pass
 
 
@@ -66,7 +75,6 @@ class StockLedgerEntry(Document):
 		stock_uom: DF.Link | None
 		stock_value: DF.Currency
 		stock_value_difference: DF.Currency
-		to_rename: DF.Check
 		valuation_rate: DF.Currency
 		voucher_detail_no: DF.Data | None
 		voucher_no: DF.DynamicLink | None
@@ -75,13 +83,9 @@ class StockLedgerEntry(Document):
 	# end: auto-generated types
 
 	def autoname(self):
-		"""
-		Temporarily name doc for fast insertion
-		name will be changed using autoname options (in a scheduled job)
-		"""
-		self.name = frappe.generate_hash(txt="", length=10)
-		if self.meta.autoname == "hash":
-			self.to_rename = 0
+		"""Hash even when a v11 Property Setter sets a series: a series locks its counter row on every insert."""
+		if self.meta.autoname != "hash":
+			self.name = make_autoname("hash", self.doctype)
 
 	def validate(self):
 		self.flags.ignore_submit_comment = True
@@ -96,7 +100,9 @@ class StockLedgerEntry(Document):
 		self.validate_and_set_fiscal_year()
 		self.block_transactions_against_group_warehouse()
 		self.validate_with_last_transaction_posting_time()
+		validate_no_later_adjustment_entry(self)
 		self.validate_inventory_dimension_negative_stock()
+		self.validate_serial_no_inventory_dimension()
 
 	def set_posting_datetime(self):
 		from erpnext.stock.utils import get_combine_datetime
@@ -115,30 +121,65 @@ class StockLedgerEntry(Document):
 		available_qty = self.get_available_qty_after_prev_transaction(dimensions)
 
 		diff = flt(available_qty + flt(self.actual_qty), flt_precision)  # qty after current transaction
-		if diff < 0 and abs(diff) > 0.0001:
+		if diff < 0:
 			self.throw_validation_error(diff, dimensions)
+
+		if not self.flags.defer_future_dimension_check:
+			self.validate_future_inventory_dimension_balance(diff, dimensions, flt_precision)
+
+	def validate_future_dimension_balance_after_voucher(self):
+		if self.is_cancelled or self.actual_qty >= 0:
+			return
+
+		dimensions = self._get_inventory_dimensions()
+		if not dimensions:
+			return
+
+		flt_precision = cint(frappe.db.get_default("float_precision")) or 2
+		balance = flt(self.get_available_qty_after_prev_transaction(dimensions), flt_precision)
+		self.validate_future_inventory_dimension_balance(balance, dimensions, flt_precision)
+
+	def validate_future_inventory_dimension_balance(self, balance, dimensions, precision):
+		for actual_qty in self.get_future_dimension_qty(dimensions):
+			balance = flt(balance + flt(actual_qty), precision)
+			if balance < 0:
+				self.throw_validation_error(balance, dimensions)
 
 	def get_available_qty_after_prev_transaction(self, dimensions):
 		sle = frappe.qb.DocType("Stock Ledger Entry")
-		available_qty_query = (
-			frappe.qb.from_(sle)
+		available_qty = (
+			self.get_dimension_sle_query(sle, dimensions)
 			.select(Sum(sle.actual_qty))
-			.where(
-				(sle.item_code == self.item_code)
-				& (sle.warehouse == self.warehouse)
-				& (sle.posting_datetime < self.posting_datetime)
-				& (sle.company == self.company)
-				& (sle.is_cancelled == 0)
-			)
+			.where(sle.posting_datetime <= self.posting_datetime)
+			.run()
+		)
+
+		return available_qty[0][0] or 0
+
+	def get_future_dimension_qty(self, dimensions):
+		sle = frappe.qb.DocType("Stock Ledger Entry")
+		return (
+			self.get_dimension_sle_query(sle, dimensions)
+			.select(Sum(sle.actual_qty))
+			.where(sle.posting_datetime > self.posting_datetime)
+			.groupby(sle.posting_datetime, sle.voucher_type, sle.voucher_no)
+			.orderby(sle.posting_datetime)
+			.orderby(Min(sle.creation))
+			.run(pluck=True)
+		)
+
+	def get_dimension_sle_query(self, sle, dimensions):
+		query = frappe.qb.from_(sle).where(
+			(sle.item_code == self.item_code)
+			& (sle.warehouse == self.warehouse)
+			& (sle.company == self.company)
+			& (sle.is_cancelled == 0)
 		)
 
 		for dimension, values in dimensions.items():
-			dimension_value = values.get("value")
-			available_qty_query = available_qty_query.where(sle[dimension] == dimension_value)
+			query = query.where(sle[dimension] == values.get("value"))
 
-		available_qty = available_qty_query.run()
-
-		return available_qty[0][0] or 0
+		return query
 
 	def throw_validation_error(self, diff, dimensions):
 		msg = _(
@@ -171,6 +212,88 @@ class StockLedgerEntry(Document):
 
 		return inv_dimension_dict
 
+	def validate_serial_no_inventory_dimension(self):
+		if self.is_cancelled or self.actual_qty >= 0 or not self.has_serial_no:
+			return
+
+		dimensions = get_inventory_dimensions()
+		if not dimensions:
+			return
+
+		serial_nos = get_serial_nos(self.serial_and_batch_bundle)
+		if not serial_nos and self.serial_no:
+			serial_nos = get_parsed_serial_nos(self.serial_no)
+
+		if not serial_nos:
+			return
+
+		for serial_no, values in self.get_last_inward_dimensions(serial_nos, dimensions).items():
+			mismatches = []
+			for dimension in dimensions:
+				fieldname = dimension.fieldname
+				# a blank value and NULL both mean the dimension is not set
+				expected_value = values.get(fieldname) or None
+				actual_value = self.get(fieldname) or None
+				if expected_value != actual_value:
+					mismatches.append(
+						_('{0}: expected "{1}", got "{2}"').format(
+							dimension.dimension_name,
+							expected_value or _("Not Set"),
+							actual_value or _("Not Set"),
+						)
+					)
+
+			if mismatches:
+				frappe.throw(
+					_("Serial No {0} is not available in the selected inventory dimensions: {1}").format(
+						frappe.bold(SerialBatchIdentity("Serial No").get_label(serial_no)),
+						frappe.bold(", ".join(mismatches)),
+					),
+					title=_("Incorrect Inventory Dimension"),
+					exc=SerialNoInventoryDimensionError,
+				)
+
+	def get_last_inward_dimensions(self, serial_nos, dimensions):
+		sle = frappe.qb.DocType("Stock Ledger Entry")
+		serial_entry = frappe.qb.DocType("Serial and Batch Entry")
+		dimension_fields = [sle[dimension.fieldname].as_(dimension.fieldname) for dimension in dimensions]
+		legacy_serial_condition = (
+			sle.serial_and_batch_bundle.isnull() | (sle.serial_and_batch_bundle == "")
+		) & get_legacy_serial_no_condition(sle, serial_nos, r"[\n,][[:space:]]*({})[[:space:]]*[\n,]")
+
+		rows = (
+			frappe.qb.from_(sle)
+			.left_join(serial_entry)
+			.on(serial_entry.parent == sle.serial_and_batch_bundle)
+			.select(
+				serial_entry.serial_no.as_("bundle_serial_no"),
+				sle.serial_no.as_("legacy_serial_nos"),
+				*dimension_fields,
+			)
+			.where(
+				(serial_entry.serial_no.isin(serial_nos) | legacy_serial_condition)
+				& (sle.item_code == self.item_code)
+				& (sle.actual_qty > 0)
+				& (sle.is_cancelled == 0)
+				& (sle.posting_datetime <= self.posting_datetime)
+			)
+			.orderby(sle.posting_datetime, order=frappe.qb.desc)
+			.orderby(sle.creation, order=frappe.qb.desc)
+		).run(as_dict=True)
+
+		serial_nos = set(serial_nos)
+		last_inward_dimensions = {}
+		for row in rows:
+			row_serial_nos = (
+				[row.bundle_serial_no]
+				if row.bundle_serial_no
+				else get_parsed_serial_nos(row.legacy_serial_nos)
+			)
+			for serial_no in serial_nos.intersection(row_serial_nos):
+				last_inward_dimensions.setdefault(serial_no, row)
+
+		return last_inward_dimensions
+
 	def on_submit(self):
 		self.check_stock_frozen_date()
 
@@ -178,7 +301,8 @@ class StockLedgerEntry(Document):
 		if frappe.in_test and frappe.flags.ignore_serial_batch_bundle_validation:
 			return
 
-		if self.is_adjustment_entry:
+		# a write-off moves no serial no or batch; the reset of an Adjustment Entry does
+		if self.is_adjustment_entry and not self.serial_and_batch_bundle:
 			return
 
 		if not self.get("via_landed_cost_voucher"):
@@ -195,7 +319,7 @@ class StockLedgerEntry(Document):
 		mandatory = ["warehouse", "posting_date", "voucher_type", "voucher_no", "company"]
 		for k in mandatory:
 			if not self.get(k):
-				frappe.throw(_("{0} is required").format(_(self.meta.get_label(k))))
+				frappe.throw(_("{0} is required").format(self.meta.get_translated_label(k)))
 
 		if self.voucher_type != "Stock Reconciliation" and not self.actual_qty:
 			frappe.throw(_("Actual Qty is mandatory"))
@@ -222,63 +346,26 @@ class StockLedgerEntry(Document):
 			self.db_set(values_to_be_change)
 
 		if not item_detail:
-			self.throw_error_message(f"Item {self.item_code} not found")
+			frappe.throw(_("Item {0} not found").format(self.item_code))
 
 		if item_detail.has_variants:
-			self.throw_error_message(
-				f"Stock cannot exist for Item {self.item_code} since has variants",
+			frappe.throw(
+				_("Stock cannot exist for Item {0} since it has variants").format(self.item_code),
 				ItemTemplateCannotHaveStock,
 			)
 
 		if item_detail.is_stock_item != 1:
-			self.throw_error_message(f"Item {self.item_code} must be a stock Item")
+			frappe.throw(_("Item {0} must be a stock Item").format(self.item_code))
 
 		if item_detail.has_serial_no or item_detail.has_batch_no:
-			if not self.serial_and_batch_bundle and not self.is_standard_cost_revaluation():
-				self.throw_error_message(f"Serial No / Batch No are mandatory for Item {self.item_code}")
+			if not self.serial_and_batch_bundle:
+				frappe.throw(_("Serial No / Batch No are mandatory for Item {0}").format(self.item_code))
 
 		if self.serial_and_batch_bundle and not item_detail.has_serial_no and not item_detail.has_batch_no:
-			self.throw_error_message(f"Serial No and Batch No are not allowed for Item {self.item_code}")
-
-	def is_standard_cost_revaluation(self):
-		"""A Standard Cost item is revalued through a Stock Reconciliation that changes the rate only
-		(qty unchanged); it carries no serial/batch bundle, so the bundle requirement is bypassed."""
-		from erpnext.stock.doctype.stock_reconciliation.stock_reconciliation import is_standard_cost_item
-
-		return self.voucher_type == "Stock Reconciliation" and is_standard_cost_item(
-			self.item_code, self.company
-		)
-
-	def throw_error_message(self, message, exception=frappe.ValidationError):
-		frappe.throw(_(message), exception)
+			frappe.throw(_("Serial No and Batch No are not allowed for Item {0}").format(self.item_code))
 
 	def check_stock_frozen_date(self):
-		stock_settings = frappe.get_cached_doc("Stock Settings")
-
-		if stock_settings.stock_frozen_upto:
-			if (
-				getdate(self.posting_date) <= getdate(stock_settings.stock_frozen_upto)
-				and stock_settings.stock_auth_role not in frappe.get_roles()
-			):
-				frappe.throw(
-					_("Stock transactions before {0} are frozen").format(
-						formatdate(stock_settings.stock_frozen_upto)
-					),
-					StockFreezeError,
-				)
-
-		stock_frozen_upto_days = cint(stock_settings.stock_frozen_upto_days)
-		if stock_frozen_upto_days:
-			older_than_x_days_ago = (
-				add_days(getdate(self.posting_date), stock_frozen_upto_days) <= date.today()
-			)
-			if older_than_x_days_ago and stock_settings.stock_auth_role not in frappe.get_roles():
-				frappe.throw(
-					_("Not allowed to update stock transactions older than {0}").format(
-						stock_frozen_upto_days
-					),
-					StockFreezeError,
-				)
+		check_stock_frozen_date(self.posting_date)
 
 	def scrub_posting_time(self):
 		if not self.posting_time or self.posting_time == "00:0":
@@ -295,7 +382,9 @@ class StockLedgerEntry(Document):
 			if expiry_date:
 				if getdate(self.posting_date) > getdate(expiry_date):
 					frappe.throw(
-						_("Batch {0} of Item {1} has expired.").format(self.batch_no, self.item_code)
+						_("Batch {0} of Item {1} has expired.").format(
+							SerialBatchIdentity("Batch").get_label(self.batch_no), self.item_code
+						)
 					)
 
 	def validate_and_set_fiscal_year(self):
@@ -352,7 +441,7 @@ class StockLedgerEntry(Document):
 					).format(frappe.bold(self.item_code), frappe.bold(self.warehouse))
 
 					msg += "<br><br>" + _("Please contact any of the following users for this transaction.")
-					msg += "<br>" + "<br>".join(authorized_users)
+					msg += "<br>" + "<br>".join(get_user_display_id(user) for user in authorized_users)
 					frappe.throw(msg, BackDatedStockTransaction, title=_("Backdated Stock Entry"))
 
 	def on_cancel(self):
@@ -376,3 +465,28 @@ def on_doctype_update():
 			index_name="sle_active_posting",
 			where="is_cancelled = 0",
 		)
+
+
+def check_stock_frozen_date(posting_date):
+	stock_settings = frappe.get_cached_doc("Stock Settings")
+
+	if stock_settings.stock_frozen_upto:
+		if (
+			getdate(posting_date) <= getdate(stock_settings.stock_frozen_upto)
+			and stock_settings.stock_auth_role not in frappe.get_roles()
+		):
+			frappe.throw(
+				_("Stock transactions before {0} are frozen").format(
+					formatdate(stock_settings.stock_frozen_upto)
+				),
+				StockFreezeError,
+			)
+
+	stock_frozen_upto_days = cint(stock_settings.stock_frozen_upto_days)
+	if stock_frozen_upto_days:
+		older_than_x_days_ago = add_days(getdate(posting_date), stock_frozen_upto_days) <= date.today()
+		if older_than_x_days_ago and stock_settings.stock_auth_role not in frappe.get_roles():
+			frappe.throw(
+				_("Not allowed to update stock transactions older than {0}").format(stock_frozen_upto_days),
+				StockFreezeError,
+			)

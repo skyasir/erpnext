@@ -10,9 +10,11 @@ from frappe.contacts.address_and_contact import load_address_and_contact
 from frappe.model.document import Document
 from frappe.query_builder import DocType, Interval
 from frappe.query_builder.functions import Now
-from frappe.utils import flt, get_fullname
+from frappe.utils import comma_or, flt, get_fullname, today
+from pypika.terms import Criterion
 
 from erpnext.accounts.party import validate_party_frozen_disabled
+from erpnext.crm.doctype.lead.mapper import validate_lead_is_enabled
 from erpnext.crm.utils import (
 	CRMNote,
 	copy_comments,
@@ -22,6 +24,9 @@ from erpnext.crm.utils import (
 )
 from erpnext.setup.utils import get_exchange_rate
 from erpnext.utilities.transaction_base import TransactionBase
+
+PARTY_DOCTYPES = ("Lead", "Customer", "Prospect")
+PARTY_DERIVED_FIELDS = ("territory", "customer_group")
 
 
 class Opportunity(TransactionBase, CRMNote):
@@ -64,6 +69,7 @@ class Opportunity(TransactionBase, CRMNote):
 		items: DF.Table[OpportunityItem]
 		job_title: DF.Data | None
 		language: DF.Link | None
+		lost_on: DF.Date | None
 		lost_reasons: DF.TableMultiSelect[OpportunityLostReasonDetail]
 		market_segment: DF.Link | None
 		naming_series: DF.Literal["CRM-OPP-.YYYY.-"]
@@ -94,48 +100,54 @@ class Opportunity(TransactionBase, CRMNote):
 	# end: auto-generated types
 
 	def onload(self):
-		ref_doc = frappe.get_doc(self.opportunity_from, self.party_name)
-
-		load_address_and_contact(ref_doc)
 		load_address_and_contact(self)
+		if self.party_name and frappe.has_permission(self.opportunity_from, "read", self.party_name):
+			self.add_party_address_and_contact()
 
-		ref_doc_contact_list = ref_doc.get("__onload").get("contact_list")
-		opportunity_doc_contact_list = [
-			contact
-			for contact in self.get("__onload").get("contact_list")
-			if contact not in ref_doc_contact_list
-		]
-		ref_doc_contact_list.extend(opportunity_doc_contact_list)
-		ref_doc.set_onload("contact_list", ref_doc_contact_list)
+	def add_party_address_and_contact(self):
+		"""Show the party's contacts and addresses first, followed by the ones linked to this Opportunity."""
+		party = frappe.get_doc(self.opportunity_from, self.party_name)
+		load_address_and_contact(party)
 
-		ref_doc_addr_list = ref_doc.get("__onload").get("addr_list")
-		opportunity_doc_addr_list = [
-			addr for addr in self.get("__onload").get("addr_list") if addr not in ref_doc_addr_list
-		]
-		ref_doc_addr_list.extend(opportunity_doc_addr_list)
-		ref_doc.set_onload("addr_list", ref_doc_addr_list)
-
-		self.set("__onload", ref_doc.get("__onload"))
+		for key in ("contact_list", "addr_list"):
+			party_list = party.get("__onload").get(key)
+			party_list.extend(entry for entry in self.get("__onload").get(key) if entry not in party_list)
+			self.set_onload(key, party_list)
 
 	def after_insert(self):
 		if self.opportunity_from == "Lead":
 			frappe.get_doc("Lead", self.party_name).set_status(update=True)
 
-			link_open_tasks(self.opportunity_from, self.party_name, self)
-			link_open_events(self.opportunity_from, self.party_name, self)
-			if frappe.db.get_single_value("CRM Settings", "carry_forward_communication_and_comments"):
-				copy_comments(self.opportunity_from, self.party_name, self)
-				link_communications(self.opportunity_from, self.party_name, self)
+			ignore_permissions = self.flags.ignore_permissions
+			link_open_tasks(self.opportunity_from, self.party_name, self, ignore_permissions)
+			link_open_events(self.opportunity_from, self.party_name, self, ignore_permissions)
+
+		if self.opportunity_from in ("Lead", "Prospect"):
+			self.carry_forward_communication()
+
+	def carry_forward_communication(self):
+		if frappe.db.get_single_value("CRM Settings", "carry_forward_communication_and_comments"):
+			ignore_permissions = self.flags.ignore_permissions
+			copy_comments(self.opportunity_from, self.party_name, self, ignore_permissions)
+			link_communications(self.opportunity_from, self.party_name, self, ignore_permissions)
 
 	def validate(self):
 		self.set_opportunity_type()
+		self.validate_lead()
 		self.make_new_lead_if_required()
+		self.validate_opportunity_from()
 		self.validate_item_details()
 		self.validate_uom_is_integer("uom", "qty")
 		self.validate_cust_name()
 		self.validate_party()
+		self.validate_party_specific_items()
+		self.set_party_address_and_contact(self.opportunity_from, "party_name")
+		self.validate_party_contact_and_address()
+		self.refresh_party_fields()
 		self.map_fields()
 		self.validate_qty()
+		self.validate_status()
+		self.set_lost_on()
 		self.set_exchange_rate()
 
 		if not self.title:
@@ -145,6 +157,29 @@ class Opportunity(TransactionBase, CRMNote):
 
 	def on_update(self):
 		self.update_prospect()
+		if self.has_value_changed("status"):
+			self.update_lead_status()
+
+	def after_delete(self):
+		self.update_lead_status()
+
+	def update_lead_status(self):
+		if self.opportunity_from == "Lead" and frappe.db.exists("Lead", self.party_name):
+			frappe.get_doc("Lead", self.party_name).set_status(update=True)
+
+	def on_trash(self):
+		frappe.db.delete("Prospect Opportunity", {"opportunity": self.name})
+
+	def validate_party_specific_items(self):
+		from erpnext.accounts.services.party_validation import PartyValidator
+
+		PartyValidator(self).validate_party_specific_items()
+
+	def validate_opportunity_from(self):
+		if self.opportunity_from not in PARTY_DOCTYPES:
+			frappe.throw(
+				_("Opportunity From must be one of {0}").format(comma_or([_(d) for d in PARTY_DOCTYPES]))
+			)
 
 	def validate_qty(self):
 		for item in self.items:
@@ -155,18 +190,66 @@ class Opportunity(TransactionBase, CRMNote):
 					)
 				)
 
+	def validate_status(self):
+		"""Refuse a status set by hand only where it contradicts the linked quotations."""
+		if self.is_new() or not self.has_value_changed("status"):
+			return
+
+		self.validate_status_against_quotations(self.get_quotation_status())
+		previous = self.get_doc_before_save()
+		if previous and previous.status == "Lost":
+			self.lost_reasons = []
+			self.order_lost_reason = None
+
+	def validate_status_against_quotations(self, quotation_status: str | None) -> None:
+		if self.status == "Lost" and quotation_status:
+			frappe.throw(_("Cannot declare as Lost because an active Quotation exists."))
+
+		if self.status in ("Quotation", "Converted") and self.status != quotation_status:
+			frappe.throw(
+				_("Status {0} is set from the Opportunity's Quotations").format(frappe.bold(_(self.status)))
+			)
+
+		if quotation_status == "Converted" and self.status != "Converted":
+			frappe.throw(_("Status cannot be changed because an ordered Quotation exists."))
+
+	def get_quotation_status(self) -> str | None:
+		if self.has_ordered_quotation():
+			return "Converted"
+		if self.has_active_quotation():
+			return "Quotation"
+
+	def set_lost_on(self) -> None:
+		if self.has_value_changed("status"):
+			self.lost_on = self.get_lost_on()
+
+	def get_lost_on(self) -> str | None:
+		return today() if self.status == "Lost" else None
+
+	def set_status(self, update: bool = False, status: str | None = None, update_modified: bool = True):
+		"""Also keep Lost On in step when the status is changed from a linked Quotation."""
+		previous_status = self.status
+		super().set_status(update=update, status=status, update_modified=update_modified)
+		if update and self.status != previous_status:
+			self.db_set("lost_on", self.get_lost_on(), update_modified=update_modified)
+
 	def map_fields(self):
-		for field in self.meta.get_valid_columns():
-			if not self.get(field) and frappe.db.field_exists(self.opportunity_from, field):
-				try:
-					value = frappe.db.get_value(self.opportunity_from, self.party_name, field)
-					self.set(field, value)
-				except Exception:
-					continue
+		"""Fill empty columns from the party's standard fields of the same name."""
+		party_meta = frappe.get_meta(self.opportunity_from)
+		party_columns = set(party_meta.get_valid_columns()).intersection(
+			df.fieldname for df in party_meta.fields if not df.get("is_custom_field")
+		)
+		fields = [f for f in self.meta.get_valid_columns() if not self.get(f) and f in party_columns]
+		if not fields:
+			return
+
+		values = frappe.db.get_value(self.opportunity_from, self.party_name, fields, as_dict=True) or {}
+		for field in fields:
+			self.set(field, values.get(field))
 
 	def set_opportunity_type(self):
 		if self.is_new() and not self.opportunity_type:
-			self.opportunity_type = _("Sales")
+			self.opportunity_type = "Sales"
 
 	def set_exchange_rate(self):
 		company_currency = frappe.get_cached_value("Company", self.company, "default_currency")
@@ -174,8 +257,17 @@ class Opportunity(TransactionBase, CRMNote):
 			self.conversion_rate = 1.0
 			return
 
-		if not self.conversion_rate or self.conversion_rate == 1.0:
-			self.conversion_rate = get_exchange_rate(self.currency, company_currency, self.transaction_date)
+		if not self.conversion_rate or self.conversion_rate == 1.0 or self.is_currency_changed_alone():
+			self.conversion_rate = get_exchange_rate(
+				self.currency, company_currency, self.transaction_date, "for_selling"
+			)
+
+	def is_currency_changed_alone(self) -> bool:
+		return (
+			not self.is_new()
+			and self.has_value_changed("currency")
+			and not self.has_value_changed("conversion_rate")
+		)
 
 	def calculate_totals(self):
 		total = base_total = 0
@@ -188,14 +280,11 @@ class Opportunity(TransactionBase, CRMNote):
 
 		self.total = flt(total)
 		self.base_total = flt(base_total)
+		self.base_opportunity_amount = flt(self.opportunity_amount) * flt(self.conversion_rate)
 
 	def update_prospect(self):
-		prospect_name = None
-		if self.opportunity_from == "Prospect" and self.party_name:
-			prospect_name = self.party_name
-		elif self.opportunity_from == "Lead":
-			prospect_name = frappe.db.get_value("Prospect Lead", {"lead": self.party_name}, "parent")
-
+		prospect_name = get_party_prospect(self.opportunity_from, self.party_name)
+		self.remove_from_previous_prospect(prospect_name)
 		if prospect_name:
 			prospect = frappe.get_doc("Prospect", prospect_name)
 
@@ -222,6 +311,19 @@ class Opportunity(TransactionBase, CRMNote):
 				prospect.flags.ignore_permissions = True
 				prospect.flags.ignore_mandatory = True
 				prospect.save()
+
+	def remove_from_previous_prospect(self, prospect_name: str | None):
+		"""Remove the row added for the previous party; rows added by hand on other Prospects stay."""
+		previous = self.get_doc_before_save()
+		if not previous:
+			return
+
+		previous_prospect = get_party_prospect(previous.opportunity_from, previous.party_name)
+		if previous_prospect and previous_prospect != prospect_name:
+			frappe.db.delete(
+				"Prospect Opportunity",
+				{"opportunity": self.name, "parenttype": "Prospect", "parent": previous_prospect},
+			)
 
 	def make_new_lead_if_required(self):
 		"""Set lead against new opportunity"""
@@ -276,6 +378,9 @@ class Opportunity(TransactionBase, CRMNote):
 		self, lost_reasons_list: list, competitors: list, detailed_reason: str | None = None
 	):
 		if not self.has_active_quotation():
+			if not lost_reasons_list:
+				frappe.throw(_("Please select at least one Lost Reason"))
+
 			self.status = "Lost"
 			self.lost_reasons = []
 			self.competitors = []
@@ -294,59 +399,36 @@ class Opportunity(TransactionBase, CRMNote):
 		else:
 			frappe.throw(_("Cannot declare as Lost because an active Quotation exists."))
 
-	def has_active_quotation(self):
-		if not self.get("items", []):
-			return frappe.get_all(
-				"Quotation",
-				{
-					"opportunity": self.name,
-					"status": ("not in", ["Lost", "Cancelled", "Expired"]),
-					"docstatus": 1,
-				},
-				"name",
-			)
-		else:
-			q = frappe.qb.DocType("Quotation")
-			qi = frappe.qb.DocType("Quotation Item")
-			return (
-				frappe.qb.from_(q)
-				.inner_join(qi)
-				.on(q.name == qi.parent)
-				.select(q.name)
-				.where(
-					(q.docstatus == 1)
-					& (qi.prevdoc_docname == self.name)
-					& q.status.notin(["Lost", "Cancelled", "Expired"])
-				)
-				.run()
-			)
+	def has_active_quotation(self) -> list[str]:
+		quotation = frappe.qb.DocType("Quotation")
+		return self.get_linked_quotations(
+			(quotation.docstatus == 1)
+			& (quotation.is_active == 1)
+			& quotation.status.notin(["Lost", "Cancelled", "Expired"])
+		)
 
-	def has_ordered_quotation(self):
-		if not self.get("items", []):
-			return frappe.get_all(
-				"Quotation",
-				{
-					"opportunity": self.name,
-					"status": ("in", ["Ordered", "Partially Ordered"]),
-					"docstatus": 1,
-				},
-				"name",
+	def has_ordered_quotation(self) -> list[str]:
+		quotation = frappe.qb.DocType("Quotation")
+		return self.get_linked_quotations(
+			(quotation.docstatus == 1) & quotation.status.isin(["Ordered", "Partially Ordered"])
+		)
+
+	def get_linked_quotations(self, condition: Criterion) -> list[str]:
+		"""Quotations made from this Opportunity, linked in the header or in the items."""
+		quotation = frappe.qb.DocType("Quotation")
+		quotation_item = frappe.qb.DocType("Quotation Item")
+		return (
+			frappe.qb.from_(quotation)
+			.left_join(quotation_item)
+			.on(quotation_item.parent == quotation.name)
+			.select(quotation.name)
+			.distinct()
+			.where(
+				condition
+				& ((quotation.opportunity == self.name) | (quotation_item.prevdoc_docname == self.name))
 			)
-		else:
-			q = frappe.qb.DocType("Quotation")
-			qi = frappe.qb.DocType("Quotation Item")
-			return (
-				frappe.qb.from_(q)
-				.inner_join(qi)
-				.on(q.name == qi.parent)
-				.select(q.name)
-				.where(
-					(q.docstatus == 1)
-					& (qi.prevdoc_docname == self.name)
-					& (q.status.isin(["Ordered", "Partially Ordered"]))
-				)
-				.run()
-			)
+			.run(pluck=True)
+		)
 
 	def has_lost_quotation(self):
 		lost_quotation = frappe.get_all(
@@ -360,6 +442,65 @@ class Opportunity(TransactionBase, CRMNote):
 	def validate_party(self) -> None:
 		if self.opportunity_from == "Customer":
 			validate_party_frozen_disabled(self.company, "Customer", self.party_name)
+
+	def validate_lead(self) -> None:
+		"""Runs before make_new_lead_if_required, so an inbound email from a disabled lead still gets its Opportunity."""
+		if self.opportunity_from == "Lead" and self.party_name and self.has_party_changed():
+			validate_lead_is_enabled(self.party_name, "Opportunity")
+
+	def validate_party_contact_and_address(self):
+		"""Contact and address must be linked to the party, as the form's filters require."""
+		if not self.party_name:
+			return
+
+		for fieldname, doctype in (("contact_person", "Contact"), ("customer_address", "Address")):
+			value = self.get(fieldname)
+			if not value or not (self.has_value_changed(fieldname) or self.has_party_changed()):
+				continue
+
+			if not self.is_linked_to_party(doctype, value):
+				frappe.throw(
+					_("{0} {1} is not linked to {2} {3}").format(
+						_(doctype), frappe.bold(value), _(self.opportunity_from), frappe.bold(self.party_name)
+					)
+				)
+
+	def is_linked_to_party(self, doctype: str, name: str) -> bool:
+		return bool(
+			frappe.db.exists(
+				"Dynamic Link",
+				{
+					"parenttype": doctype,
+					"parent": name,
+					"link_doctype": self.opportunity_from,
+					"link_name": self.party_name,
+				},
+			)
+		)
+
+	def refresh_party_fields(self):
+		"""On a party change, replace the title and party fields still holding the previous party's values."""
+		if self.is_new() or not self.has_party_changed():
+			return
+
+		previous = self.get_doc_before_save()
+		if not self.has_value_changed("title") and self.title == previous.customer_name:
+			self.title = self.customer_name
+
+		party_meta = frappe.get_meta(self.opportunity_from)
+		for fieldname in PARTY_DERIVED_FIELDS:
+			if party_meta.has_field(fieldname) and self.holds_previous_party_value(previous, fieldname):
+				self.set(fieldname, frappe.db.get_value(self.opportunity_from, self.party_name, fieldname))
+
+	def holds_previous_party_value(self, previous: "Opportunity", fieldname: str) -> bool:
+		"""True if `fieldname` was not edited in this save and still matches what the previous party supplies."""
+		if self.has_value_changed(fieldname):
+			return False
+
+		return self.get(fieldname) == get_party_field_value(previous, fieldname)
+
+	def has_party_changed(self) -> bool:
+		return self.has_value_changed("party_name") or self.has_value_changed("opportunity_from")
 
 	def validate_cust_name(self):
 		if self.party_name:
@@ -378,20 +519,26 @@ class Opportunity(TransactionBase, CRMNote):
 				self.customer_name = self.party_name
 
 	def validate_item_details(self):
-		if not self.get("items"):
+		item_codes = list({d.item_code for d in self.items if d.item_code})
+		if not item_codes:
 			return
 
 		# set missing values
-		item_fields = ("item_name", "description", "item_group", "brand")
+		item_fields = ("item_name", "description", "item_group", "brand", "stock_uom as uom")
+		items = {
+			item.pop("name"): item
+			for item in frappe.get_all(
+				"Item", filters={"name": ("in", item_codes)}, fields=["name", *item_fields]
+			)
+		}
 
 		for d in self.items:
 			if not d.item_code:
 				continue
 
-			item = frappe.db.get_value("Item", d.item_code, item_fields, as_dict=True)
-			for key in item_fields:
+			for key, value in items.get(d.item_code, {}).items():
 				if not d.get(key):
-					d.set(key, item.get(key))
+					d.set(key, value)
 
 	def get_notification_email(self):
 		"""Hook to return the target email address for notifications."""
@@ -401,8 +548,26 @@ class Opportunity(TransactionBase, CRMNote):
 		return None
 
 
+def get_party_prospect(opportunity_from: str, party_name: str | None) -> str | None:
+	if opportunity_from == "Prospect":
+		return party_name
+	if opportunity_from == "Lead":
+		return frappe.db.get_value("Prospect Lead", {"lead": party_name}, "parent")
+
+
+def get_party_field_value(opportunity: "Opportunity", fieldname: str) -> str | None:
+	"""Return the value the opportunity's party supplies for `fieldname`, if the party has that field."""
+	if not opportunity.party_name or not frappe.get_meta(opportunity.opportunity_from).has_field(fieldname):
+		return None
+
+	return frappe.db.get_value(opportunity.opportunity_from, opportunity.party_name, fieldname)
+
+
 @frappe.whitelist()
 def get_item_details(item_code: str):
+	if frappe.db.exists("Item", item_code):
+		frappe.has_permission("Item", "read", item_code, throw=True)
+
 	item = frappe.db.get_value(
 		"Item",
 		item_code,
@@ -441,9 +606,5 @@ def auto_close_opportunity():
 		)
 	).run(pluck=True)
 
-	for opportunity in opportunities:
-		doc = frappe.get_doc("Opportunity", opportunity)
-		doc.status = "Closed"
-		doc.flags.ignore_permissions = True
-		doc.flags.ignore_mandatory = True
-		doc.save()
+	if opportunities:
+		frappe.db.set_value("Opportunity", {"name": ("in", opportunities)}, "status", "Closed")

@@ -1,14 +1,16 @@
 # Copyright (c) 2013, Frappe Technologies Pvt. Ltd. and contributors
 # For license information, please see license.txt
 
+from collections import defaultdict
 
 import frappe
 from frappe import _
 from frappe.query_builder import Order
-from frappe.query_builder.functions import Coalesce
+from frappe.query_builder.functions import Coalesce, Count, Sum
 from frappe.utils import cstr, flt
 from pypika import analytics as an
 
+from erpnext.stock.doctype.company_restriction.company_restriction import get_allowed_masters_condition
 from erpnext.stock.serial_batch_bundle import get_serial_no_status
 
 
@@ -44,31 +46,41 @@ def get_columns():
 	return columns
 
 
+def get_warehouses(warehouse):
+	if frappe.db.get_value("Warehouse", warehouse, "is_group"):
+		from erpnext.stock.doctype.warehouse.warehouse import get_child_warehouses
+
+		return get_child_warehouses(warehouse)
+
+	return [warehouse]
+
+
 def get_data(warehouse, show_disabled_items):
+	# A group (parent) warehouse holds no stock itself; stock lives in its child
+	# warehouses. Expand it to all its descendants so the report aggregates them.
+	warehouses = get_warehouses(warehouse)
+
 	filters = {"has_serial_no": True}
 	if not show_disabled_items:
 		filters["disabled"] = False
+
+	item_filters = [filters]
+	if condition := get_allowed_masters_condition(frappe.qb.DocType("Item").name, "Item"):
+		item_filters.append(condition)
+
 	serial_item_list = frappe.get_all(
 		"Item",
-		filters=filters,
+		filters=item_filters,
 		fields=["item_code", "item_name"],
 	)
 
-	status_list = ["Active", "Expired"]
+	serial_no_counts = get_serial_no_counts(warehouses)
+	bin_qty = get_bin_qty(warehouses)
 	data = []
 	for item in serial_item_list:
-		total_serial_no = frappe.db.count(
-			"Serial No",
-			filters={"item_code": item.item_code, "status": ("in", status_list), "warehouse": warehouse},
-		)
-
-		actual_qty = frappe.db.get_value(
-			"Bin", fieldname=["actual_qty"], filters={"warehouse": warehouse, "item_code": item.item_code}
-		)
-
-		# frappe.db.get_value returns null if no record exist.
-		if not actual_qty:
-			actual_qty = 0
+		total_serial_no = serial_no_counts.get(item.item_code, 0)
+		# 0 when no Bin record exists for the item in these warehouses
+		actual_qty = flt(bin_qty.get(item.item_code))
 
 		difference = total_serial_no - actual_qty
 
@@ -83,6 +95,28 @@ def get_data(warehouse, show_disabled_items):
 		data.append(row)
 
 	return data
+
+
+def get_serial_no_counts(warehouses):
+	serial_no = frappe.qb.DocType("Serial No")
+	return dict(
+		frappe.qb.from_(serial_no)
+		.select(serial_no.item_code, Count("*"))
+		.where(serial_no.status.isin(["Active", "Expired"]) & serial_no.warehouse.isin(warehouses))
+		.groupby(serial_no.item_code)
+		.run()
+	)
+
+
+def get_bin_qty(warehouses):
+	bin_table = frappe.qb.DocType("Bin")
+	return dict(
+		frappe.qb.from_(bin_table)
+		.select(bin_table.item_code, Sum(bin_table.actual_qty))
+		.where(bin_table.warehouse.isin(warehouses))
+		.groupby(bin_table.item_code)
+		.run()
+	)
 
 
 SYNC_CHUNK_SIZE = 1000
@@ -118,38 +152,96 @@ def sync_serial_no_status_for_warehouse(warehouse, item_code=None):
 	if item_code:
 		filters["name"] = item_code
 
+	warehouses = get_warehouses(warehouse)
 	for item in frappe.get_all("Item", filters=filters, pluck="name"):
-		sync_serial_no_status_for_item(item, warehouse)
+		sync_serial_no_status_for_item(item, warehouses)
+		restore_serial_nos_in_stock(item, warehouses)
 
 
-def sync_serial_no_status_for_item(item_code, warehouse):
+def restore_serial_nos_in_stock(item_code, warehouses):
+	serial_nos = get_serial_nos_received_in(item_code, warehouses)
+	if not serial_nos:
+		return
+
+	last_moves = get_last_ledger_moves(item_code, serial_nos)
+	warehouse_wise_serial_nos = defaultdict(list)
+	for serial_no in serial_nos:
+		row = last_moves.get(serial_no)
+		if row and flt(row.qty) > 0 and row.warehouse in warehouses:
+			warehouse_wise_serial_nos[row.warehouse].append(serial_no)
+
+	for warehouse, names in warehouse_wise_serial_nos.items():
+		set_serial_no_state(names, warehouse, "Active")
+
+
+def get_serial_nos_received_in(item_code, warehouses):
+	entry = frappe.qb.DocType("Serial and Batch Entry")
+	serial_no = frappe.qb.DocType("Serial No")
+	return (
+		frappe.qb.from_(entry)
+		.inner_join(serial_no)
+		.on(serial_no.name == entry.serial_no)
+		.select(entry.serial_no)
+		.distinct()
+		.where(
+			(entry.item_code == item_code)
+			& (entry.docstatus == 1)
+			& (Coalesce(entry.is_cancelled, 0) == 0)
+			& (entry.qty > 0)
+			& (entry.warehouse.isin(warehouses))
+			& (
+				(serial_no.status.notin(["Active", "Expired"]))
+				| (Coalesce(serial_no.warehouse, "").notin(warehouses))
+			)
+		)
+		.run(pluck=True)
+	)
+
+
+def sync_serial_no_status_for_item(item_code, warehouses):
 	"""Correct Serial No records this report counts in the warehouse but whose last
 	stock ledger movement says the stock left it. Reposting rebuilds qty and valuation
 	from the ledger but never rewrites Serial No warehouse/status, so records orphaned
 	by cancelled or amended vouchers keep inflating the serial count."""
 	serial_nos = frappe.get_all(
 		"Serial No",
-		filters={"item_code": item_code, "warehouse": warehouse, "status": ("in", ["Active", "Expired"])},
-		pluck="name",
+		filters={
+			"item_code": item_code,
+			"warehouse": ("in", warehouses),
+			"status": ("in", ["Active", "Expired"]),
+		},
+		fields=["name", "warehouse"],
 	)
 	if not serial_nos:
 		return
 
-	last_moves = get_last_ledger_moves(item_code, serial_nos)
+	last_moves = get_last_ledger_moves(item_code, [d.name for d in serial_nos])
+	state_wise_serial_nos = defaultdict(list)
 	for serial_no in serial_nos:
-		row = last_moves.get(serial_no)
-		if row and flt(row.qty) > 0 and row.warehouse == warehouse:
+		row = last_moves.get(serial_no.name)
+		if row and flt(row.qty) > 0 and row.warehouse == serial_no.warehouse:
 			continue
 
-		set_serial_no_state_from_ledger(serial_no, row)
+		state_wise_serial_nos[get_serial_no_state_from_ledger(row)].append(serial_no.name)
+
+	for (warehouse, status), names in state_wise_serial_nos.items():
+		set_serial_no_state(names, warehouse, status)
 
 
-def set_serial_no_state_from_ledger(serial_no, row):
-	if not row:
+def set_serial_no_state(serial_nos, warehouse, status):
+	for start in range(0, len(serial_nos), SYNC_CHUNK_SIZE):
 		frappe.db.set_value(
-			"Serial No", serial_no, {"warehouse": None, "status": "Inactive"}, update_modified=False
+			"Serial No",
+			{"name": ("in", serial_nos[start : start + SYNC_CHUNK_SIZE])},
+			{"warehouse": warehouse, "status": status},
+			update_modified=False,
 		)
-		return
+
+
+def get_serial_no_state_from_ledger(row):
+	"""(warehouse, status) of a serial no as per its last ledger move."""
+	if not row:
+		return None, "Inactive"
 
 	status = get_serial_no_status(
 		frappe._dict(
@@ -161,9 +253,7 @@ def set_serial_no_state_from_ledger(serial_no, row):
 		)
 	)
 	warehouse = row.warehouse if status == "Active" else None
-	frappe.db.set_value(
-		"Serial No", serial_no, {"warehouse": warehouse, "status": status}, update_modified=False
-	)
+	return warehouse, status
 
 
 def get_last_ledger_moves(item_code, serial_nos):

@@ -46,6 +46,7 @@ frappe.query_reports["Warehouse wise Item Balance Age and Value"] = {
 
 				let { message: data } = await frappe.call({
 					method: "erpnext.controllers.queries.item_query",
+					type: "QUERY",
 					args: {
 						doctype: "Item",
 						txt: txt,
@@ -78,7 +79,7 @@ frappe.query_reports["Warehouse wise Item Balance Age and Value"] = {
 			options: "Warehouse",
 			get_data: function (txt) {
 				const company = frappe.query_report.get_filter_value("company");
-				return frappe.db.get_link_options("Warehouse", txt, {
+				return erpnext.utils.get_link_options("Warehouse", txt, {
 					...(company && { company }),
 				});
 			},

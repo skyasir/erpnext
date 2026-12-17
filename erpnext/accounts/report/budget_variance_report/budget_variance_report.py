@@ -4,7 +4,7 @@
 import frappe
 from frappe import _
 from frappe.query_builder.custom import MonthName
-from frappe.utils import add_months, flt, formatdate
+from frappe.utils import add_months, cstr, flt, formatdate
 
 from erpnext.accounts.doctype.accounting_dimension.accounting_dimension import get_dimensions
 from erpnext.accounts.utils import get_fiscal_year
@@ -24,6 +24,7 @@ def execute(filters=None):
 			dimensions = get_cost_center_with_children(dimensions)
 	else:
 		dimensions = get_budget_dimensions(filters)
+	dimensions = get_permitted_dimensions(filters.get("budget_against"), dimensions)
 	if not dimensions:
 		return columns, [], None, None
 
@@ -75,15 +76,18 @@ def build_budget_map(budget_records, filters):
 	Structure: {dimension_name: {account_name: {fiscal_year: {month_name: {"budget": amount, "actual": amount}}}}}
 	"""
 	budget_map = {}
+	distributions_by_budget = get_budget_distributions(budget_records)
+	actuals_by_dimension = {}
 
 	for budget in budget_records:
-		actual_amt = get_actual_transactions(budget.dimension, filters)
+		if budget.dimension not in actuals_by_dimension:
+			actuals_by_dimension[budget.dimension] = get_actual_transactions(budget.dimension, filters)
+
+		actual_amt = actuals_by_dimension[budget.dimension]
 		budget_map.setdefault(budget.dimension, {})
 		budget_map[budget.dimension].setdefault(budget.account, {})
 
-		budget_distributions = get_budget_distributions(budget)
-
-		for row in budget_distributions:
+		for row in distributions_by_budget.get(budget.name, []):
 			if not row.start_date or not row.end_date:
 				continue
 
@@ -140,6 +144,7 @@ def get_actual_transactions(dimension_name, filters):
 			& (gle.fiscal_year >= filters.from_fiscal_year)
 			& (gle.fiscal_year <= filters.to_fiscal_year)
 			& (gle.is_cancelled == 0)
+			& (gle.voucher_type != "Period Closing Voucher")
 			& (budget[budget_against] == dimension_name)
 		)
 		# budget[budget_against] is selected from the Budget table, which is not functionally
@@ -148,6 +153,9 @@ def get_actual_transactions(dimension_name, filters):
 		.groupby(gle.name, budget[budget_against])
 		.orderby(gle.fiscal_year)
 	)
+
+	company_finance_book = frappe.get_cached_value("Company", filters.company, "default_finance_book")
+	query = query.where(gle.finance_book.isin(["", cstr(company_finance_book)]) | gle.finance_book.isnull())
 
 	if filters.get("budget_against") == "Cost Center" and dimension_name:
 		cost_centers = get_cost_center_with_children([dimension_name])
@@ -164,13 +172,17 @@ def get_actual_transactions(dimension_name, filters):
 	return actual_transactions_map
 
 
-def get_budget_distributions(budget):
-	return frappe.get_all(
+def get_budget_distributions(budget_records):
+	distributions_by_budget = {}
+	for row in frappe.get_all(
 		"Budget Distribution",
-		filters={"parent": budget.name},
-		fields=["start_date", "end_date", "amount", "percent"],
+		filters={"parent": ["in", [budget.name for budget in budget_records]]},
+		fields=["parent", "start_date", "end_date", "amount", "percent"],
 		order_by="start_date asc",
-	)
+	):
+		distributions_by_budget.setdefault(row.parent, []).append(row)
+
+	return distributions_by_budget
 
 
 def get_months_in_range(start_date, end_date):
@@ -397,6 +409,14 @@ def get_budget_dimensions(filters):
 		return query.run(pluck="name")
 	else:
 		return frappe.qb.from_(dimension).select(dimension.name).run(pluck="name")
+
+
+def get_permitted_dimensions(budget_against: str, dimensions: list) -> list:
+	"""Keep only the dimensions the user may read, in their original order."""
+	if not dimensions:
+		return []
+	permitted = set(frappe.get_list(budget_against, filters={"name": ["in", dimensions]}, pluck="name"))
+	return [dimension for dimension in dimensions if dimension in permitted]
 
 
 def validate_budget_dimensions(filters):

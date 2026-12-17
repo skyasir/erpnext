@@ -4,7 +4,6 @@
 
 import frappe
 from frappe import _
-from frappe.query_builder.functions import Sum
 from frappe.utils import cint, flt
 
 from erpnext.controllers.status_updater import StatusUpdater
@@ -73,6 +72,17 @@ class PackingSlip(StatusUpdater):
 	def on_submit(self):
 		self.update_prevdoc_status()
 
+	def before_cancel(self):
+		if self.flags.cancelled_by_delivery_note:
+			return
+
+		if cint(frappe.db.get_value("Delivery Note", self.delivery_note, "docstatus")) == 1:
+			frappe.throw(
+				_("Packing Slip cannot be cancelled as Delivery Note {0} is already submitted.").format(
+					frappe.bold(self.delivery_note)
+				)
+			)
+
 	def on_cancel(self):
 		self.update_prevdoc_status()
 
@@ -117,6 +127,8 @@ class PackingSlip(StatusUpdater):
 				)
 
 	def validate_items(self):
+		references = {}
+		reference_rows = self.get_reference_rows()
 		for item in self.items:
 			if item.qty <= 0:
 				frappe.throw(_("Row {0}: Qty must be greater than 0.").format(item.idx))
@@ -127,45 +139,117 @@ class PackingSlip(StatusUpdater):
 						item.idx
 					)
 				)
-			DocType = frappe.qb.DocType("Delivery Note Item" if item.dn_detail else "Packed Item")
-			remaining_qty = frappe.db.get_value(
-				"Delivery Note Item" if item.dn_detail else "Packed Item",
-				{"name": item.dn_detail or item.pi_detail, "docstatus": 0},
-				Sum(DocType.qty - DocType.packed_qty),
-			)
 
-			if remaining_qty is None:
+			reference = reference_rows.get((get_reference_doctype(item), item.dn_detail or item.pi_detail))
+			self.validate_reference_row(item, reference)
+			self.validate_remaining_qty(item, flt(reference.qty) - flt(reference.packed_qty))
+			references[item.dn_detail or item.pi_detail] = reference
+
+		self.validate_total_qty_per_reference(references)
+
+	def validate_total_qty_per_reference(self, references):
+		qty_by_reference = {}
+		for item in self.items:
+			key = item.dn_detail or item.pi_detail
+			qty_by_reference[key] = qty_by_reference.get(key, 0) + flt(item.qty)
+
+			reference = references[key]
+			remaining_qty = flt(reference.qty) - flt(reference.packed_qty)
+			if qty_by_reference[key] > remaining_qty:
 				frappe.throw(
-					_("Row {0}: Please provide a valid Delivery Note Item or Packed Item reference.").format(
-						item.idx
-					)
-				)
-			elif remaining_qty <= 0:
-				frappe.throw(
-					_("Row {0}: Packing Slip is already created for Item {1}.").format(
-						item.idx, frappe.bold(item.item_code)
-					)
-				)
-			elif item.qty > remaining_qty:
-				frappe.throw(
-					_("Row {0}: Qty cannot be greater than {1} for the Item {2}.").format(
+					_("Row {0}: Total packed qty cannot be greater than {1} for the Item {2}.").format(
 						item.idx, frappe.bold(remaining_qty), frappe.bold(item.item_code)
 					)
 				)
+
+	def get_reference_rows(self):
+		"""Draft rows the items refer to, by (doctype, name)."""
+		reference_rows = {}
+		for doctype in ("Delivery Note Item", "Packed Item"):
+			names = [
+				item.dn_detail or item.pi_detail
+				for item in self.items
+				if (item.dn_detail or item.pi_detail) and get_reference_doctype(item) == doctype
+			]
+			if not names:
+				continue
+
+			for row in frappe.get_all(
+				doctype,
+				filters={"name": ("in", names), "docstatus": 0},
+				fields=["name", "parent", "item_code", "qty", "packed_qty"],
+			):
+				reference_rows[(doctype, row.name)] = row
+
+		return reference_rows
+
+	def validate_reference_row(self, item, reference):
+		if not reference or reference.parent != self.delivery_note or reference.item_code != item.item_code:
+			frappe.throw(
+				_("Row {0}: Please provide a valid Delivery Note Item or Packed Item reference.").format(
+					item.idx
+				)
+			)
+
+	def validate_remaining_qty(self, item, remaining_qty):
+		if remaining_qty <= 0:
+			frappe.throw(
+				_("Row {0}: Packing Slip is already created for Item {1}.").format(
+					item.idx, frappe.bold(item.item_code)
+				)
+			)
+		elif item.qty > remaining_qty:
+			frappe.throw(
+				_("Row {0}: Qty cannot be greater than {1} for the Item {2}.").format(
+					item.idx, frappe.bold(remaining_qty), frappe.bold(item.item_code)
+				)
+			)
 
 	def set_missing_values(self):
 		if not self.from_case_no:
 			self.from_case_no = self.get_recommended_case_no()
 
+		item_weights = self.get_item_weights()
+		conversion_factors = self.get_conversion_factors()
+
 		for item in self.items:
-			weight_per_unit, weight_uom = frappe.db.get_value(
-				"Item", item.item_code, ["weight_per_unit", "weight_uom"]
-			)
+			weight_per_unit, weight_uom = item_weights.get(item.item_code, (None, None))
 
 			if weight_per_unit and not item.net_weight:
-				item.net_weight = weight_per_unit
+				item.net_weight = flt(weight_per_unit) * (flt(conversion_factors.get(item.dn_detail)) or 1.0)
 			if weight_uom and not item.weight_uom:
 				item.weight_uom = weight_uom
+
+	def get_item_weights(self):
+		"""(weight_per_unit, weight_uom) of each item."""
+		item_codes = list({item.item_code for item in self.items if item.item_code})
+		if not item_codes:
+			return {}
+
+		return {
+			name: (weight_per_unit, weight_uom)
+			for name, weight_per_unit, weight_uom in frappe.get_all(
+				"Item",
+				filters={"name": ("in", item_codes)},
+				fields=["name", "weight_per_unit", "weight_uom"],
+				as_list=True,
+			)
+		}
+
+	def get_conversion_factors(self):
+		"""Conversion factor of each Delivery Note Item the items refer to."""
+		dn_details = [item.dn_detail for item in self.items if item.dn_detail]
+		if not dn_details:
+			return {}
+
+		return dict(
+			frappe.get_all(
+				"Delivery Note Item",
+				filters={"name": ("in", dn_details)},
+				fields=["name", "conversion_factor"],
+				as_list=True,
+			)
+		)
 
 	def get_recommended_case_no(self):
 		"""Returns the next case no. for a new packing slip for a delivery note"""
@@ -202,12 +286,17 @@ class PackingSlip(StatusUpdater):
 			self.gross_weight_pkg = self.net_weight_pkg
 
 
+def get_reference_doctype(item):
+	return "Delivery Note Item" if item.dn_detail else "Packed Item"
+
+
 @frappe.whitelist()
 @frappe.validate_and_sanitize_search_inputs
 def item_details(doctype: str, txt: str, searchfield: str, start: int, page_len: int, filters: dict):
 	item = frappe.qb.DocType("Item")
 	dn_item = frappe.qb.DocType("Delivery Note Item")
 	delivery_note = (filters or {}).get("delivery_note")
+	frappe.has_permission("Delivery Note", "read", delivery_note, throw=True)
 
 	query = frappe.qb.get_query(
 		"Item",

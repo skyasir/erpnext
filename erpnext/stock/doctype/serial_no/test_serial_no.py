@@ -5,6 +5,8 @@
 # For license information, please see license.txt
 
 
+from unittest.mock import patch
+
 import frappe
 from frappe import _dict
 from frappe.utils import add_days, nowdate, random_string
@@ -45,6 +47,64 @@ class TestSerialNo(ERPNextTestSuite):
 
 		sr.warehouse = "_Test Warehouse - _TC"
 		self.assertTrue(SerialNoCannotCannotChangeError, sr.save)
+
+	def test_cancelled_stock_reconciliation_marks_serials_inactive(self):
+		from erpnext.stock.doctype.stock_reconciliation.test_stock_reconciliation import (
+			create_stock_reconciliation,
+		)
+		from erpnext.stock.serial_batch_bundle import get_serial_nos_from_bundle
+
+		item_code = make_item(
+			properties={"has_serial_no": 1, "is_stock_item": 1, "serial_no_series": "SNRECO-.#####"}
+		).name
+		reco = create_stock_reconciliation(
+			item_code=item_code, warehouse="_Test Warehouse - _TC", qty=2, rate=100
+		)
+		serial_nos = get_serial_nos_from_bundle(reco.items[0].serial_and_batch_bundle)
+		reco.cancel()
+
+		for serial_no in serial_nos:
+			self.assertEqual(frappe.db.get_value("Serial No", serial_no, "status"), "Inactive")
+
+	def test_purchase_return_marks_serial_inactive(self):
+		from erpnext.stock.doctype.purchase_receipt.mapper import make_purchase_return
+		from erpnext.stock.serial_batch_bundle import get_serial_nos_from_bundle
+
+		item_code = make_item(
+			properties={
+				"has_serial_no": 1,
+				"is_stock_item": 1,
+				"serial_no_series": "SNPRET-.#####",
+				"warranty_period": 365,
+			}
+		).name
+		receipt = make_purchase_receipt(item_code=item_code, qty=1)
+		serial_no = get_serial_nos_from_bundle(receipt.items[0].serial_and_batch_bundle)[0]
+
+		make_purchase_return(receipt.name).submit()
+
+		status, warranty_expiry_date = frappe.db.get_value(
+			"Serial No", serial_no, ["status", "warranty_expiry_date"]
+		)
+		self.assertEqual((status, warranty_expiry_date), ("Inactive", None))
+
+	def test_stock_managed_fields_cannot_be_edited(self):
+		from erpnext.stock.serial_batch_bundle import get_serial_nos_from_bundle
+
+		item_code = make_item(
+			properties={"has_serial_no": 1, "is_stock_item": 1, "serial_no_series": "SNEDIT-.#####"}
+		).name
+		receipt = make_purchase_receipt(item_code=item_code, qty=1)
+		serial_no = get_serial_nos_from_bundle(receipt.items[0].serial_and_batch_bundle)[0]
+
+		for fieldname, value in (
+			("status", "Inactive"),
+			("purchase_rate", 1),
+			("customer", "_Test Customer"),
+		):
+			doc = frappe.get_doc("Serial No", serial_no)
+			doc.set(fieldname, value)
+			self.assertRaises(SerialNoCannotCannotChangeError, doc.save)
 
 	def test_inter_company_transfer(self):
 		se = make_serialized_item(self, target_warehouse="_Test Warehouse - _TC")
@@ -194,7 +254,7 @@ class TestSerialNo(ERPNextTestSuite):
 		serial_nos = ["LOWVALUATION", "HIGHVALUATION"]
 
 		for serial_no in serial_nos:
-			if not frappe.db.exists("Serial No", serial_no):
+			if not frappe.db.exists("Serial No", {"item_code": item_code, "serial_no": serial_no}):
 				frappe.get_doc(
 					{
 						"doctype": "Serial No",
@@ -203,6 +263,11 @@ class TestSerialNo(ERPNextTestSuite):
 						"company": "_Test Company",
 					}
 				).insert()
+
+		serial_nos = [
+			frappe.db.get_value("Serial No", {"item_code": item_code, "serial_no": number}, "name")
+			for number in serial_nos
+		]
 
 		make_stock_entry(
 			item_code=item_code, to_warehouse=warehouse, qty=1, rate=42, serial_no=[serial_nos[0]]
@@ -227,6 +292,18 @@ class TestSerialNo(ERPNextTestSuite):
 			"stock_value_difference",
 		)
 		self.assertEqual(value_diff, -113)
+
+	def test_serial_no_series_with_fieldname(self):
+		item_code = make_item(
+			"_Test Serial Item Fieldname Series",
+			{"has_serial_no": 1, "serial_no_series": "SNF-.{reference_name}.-.#####"},
+		).name
+		pr = make_purchase_receipt(item_code=item_code, qty=2)
+
+		serial_nos = frappe.get_all(
+			"Serial No", {"item_code": item_code}, pluck="serial_no", order_by="serial_no"
+		)
+		self.assertEqual(serial_nos, [f"SNF-{pr.name}-00001", f"SNF-{pr.name}-00002"])
 
 	def test_auto_fetch(self):
 		item_code = make_item(
@@ -332,6 +409,43 @@ class TestSerialNo(ERPNextTestSuite):
 		)
 
 		self.assertEqual(non_expired_serials, [])
+
+	def test_backdated_auto_fetch_skips_serial_nos_out_of_stock_then(self):
+		from erpnext.stock.serial_batch_bundle.availability import serial_nos
+
+		item_code = make_item(properties={"has_serial_no": 1, "serial_no_series": "TBAF.#####"}).name
+		warehouse, other_warehouse = "_Test Warehouse - _TC", "_Test Warehouse 1 - _TC"
+
+		first = make_stock_entry(
+			item_code=item_code, to_warehouse=warehouse, qty=2, posting_date=add_days(nowdate(), -10)
+		)
+		second = make_stock_entry(
+			item_code=item_code, to_warehouse=warehouse, qty=2, posting_date=add_days(nowdate(), -9)
+		)
+		moved = get_serial_nos_from_bundle(first.items[0].serial_and_batch_bundle)
+		for from_wh, to_wh, days in ((warehouse, other_warehouse, -8), (other_warehouse, warehouse, -6)):
+			make_stock_entry(
+				item_code=item_code,
+				from_warehouse=from_wh,
+				to_warehouse=to_wh,
+				qty=2,
+				serial_no=moved,
+				posting_date=add_days(nowdate(), days),
+			)
+
+		kwargs = _dict(
+			{
+				"qty": 2,
+				"item_code": item_code,
+				"warehouse": warehouse,
+				"posting_date": add_days(nowdate(), -7),
+				"posting_time": "23:59:59",
+			}
+		)
+		with patch.object(serial_nos, "MIN_PAGE_LENGTH", 1):
+			fetched = get_auto_serial_nos(kwargs)
+
+		self.assertEqual(fetched, sorted(get_serial_nos_from_bundle(second.items[0].serial_and_batch_bundle)))
 
 	def test_update_maintenance_status_expires_past_warranty(self):
 		"""update_maintenance_status() must pick up the past-warranty Serial No via or_filters and flip it Out of Warranty."""
@@ -458,9 +572,7 @@ class TestSerialNo(ERPNextTestSuite):
 
 
 def get_auto_serial_nos(kwargs):
-	from erpnext.stock.doctype.serial_and_batch_bundle.serial_and_batch_bundle import (
-		get_available_serial_nos,
-	)
+	from erpnext.stock.serial_batch_bundle.availability.serial_nos import get_available_serial_nos
 
 	serial_nos = get_available_serial_nos(kwargs)
 	return sorted([d.serial_no for d in serial_nos])

@@ -1,6 +1,6 @@
 frappe.provide("erpnext.utils");
 
-// Doctypes the map can be opened from, with their icons. Keep in sync with STAGES in
+// Doctypes that have the map in their connections, with their icons. Keep in sync with STAGES in
 // erpnext/controllers/relationship_map.py
 const STAGE_ICONS = {
 	Quotation: "file-text",
@@ -70,51 +70,57 @@ const PADDING = 24;
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 1.5;
 const READABLE_ZOOM = 0.7;
+const MIN_HEIGHT = 260;
+const MAX_HEIGHT_RATIO = 0.65; // of the window
 const DRAG_THRESHOLD = 4;
 
+// Adds a switch to the connections of a form, to show them as a list or as a map.
 erpnext.utils.RelationshipMap = class RelationshipMap {
-	constructor({ doctype, name }) {
-		this.doctype = doctype;
-		this.name = name;
-		this.make_dialog();
-		this.load();
+	constructor(frm) {
+		this.frm = frm;
+		this.$list = frm.dashboard.transactions_area;
+		this.make();
+		this.set_view(localStorage.getItem(this.get_storage_key()) || "list");
 	}
 
-	make_dialog() {
-		this.dialog = new frappe.ui.Dialog({
-			title: __("Relationship Map: {0}", [this.name]),
-			size: "extra-large",
-		});
-		this.dialog.$wrapper.addClass("relationship-map-dialog");
-		this.dialog.$body.html(`
+	make() {
+		this.$wrapper = $(`
 			<div class="relationship-map">
 				<div class="relationship-map-toolbar">
-					<label class="relationship-map-cancelled">
+					<div class="btn-group" role="group" aria-label="${__("View")}">
+						${this.get_view_button("list", "list", __("List"))}
+						${this.get_view_button("map", "waypoints", __("Map"))}
+					</div>
+					<span class="relationship-map-notice text-muted small"></span>
+					<label class="relationship-map-cancelled relationship-map-only">
 						<input type="checkbox">
 						<span>${__("Show Cancelled")}</span>
 					</label>
-					<span class="relationship-map-notice text-muted small"></span>
-					<div class="btn-group">
+					<div class="btn-group relationship-map-only">
 						${this.get_zoom_button("out", "zoom-out", __("Zoom Out"))}
 						${this.get_zoom_button("fit", "maximize", __("Fit to Screen"))}
 						${this.get_zoom_button("in", "zoom-in", __("Zoom In"))}
 					</div>
 				</div>
-				<div class="relationship-map-viewport">
+				<div class="relationship-map-viewport relationship-map-only">
 					<!-- inline, as the stylesheet is mirrored for right-to-left languages -->
 					<div class="relationship-map-canvas" style="left: 0; transform-origin: 0 0;"></div>
 				</div>
 			</div>
-		`);
+		`).insertBefore(this.$list);
 
-		const $body = this.dialog.$body;
-		this.$notice = $body.find(".relationship-map-notice");
-		this.$viewport = $body.find(".relationship-map-viewport");
-		this.$canvas = $body.find(".relationship-map-canvas");
-		this.$show_cancelled = $body.find(".relationship-map-cancelled input");
+		this.$notice = this.$wrapper.find(".relationship-map-notice");
+		this.$viewport = this.$wrapper.find(".relationship-map-viewport");
+		this.$canvas = this.$wrapper.find(".relationship-map-canvas");
+		this.$show_cancelled = this.$wrapper.find(".relationship-map-cancelled input");
 
 		this.$show_cancelled.on("change", () => this.load());
-		$body.find("[data-zoom]").on("click", (e) => {
+		this.$wrapper.find("[data-view]").on("click", (e) => {
+			const { view } = e.currentTarget.dataset;
+			localStorage.setItem(this.get_storage_key(), view);
+			this.set_view(view);
+		});
+		this.$wrapper.find("[data-zoom]").on("click", (e) => {
 			const action = e.currentTarget.dataset.zoom;
 			if (action === "fit") this.fit();
 			else this.zoom_by(action === "in" ? 1.25 : 0.8);
@@ -122,11 +128,59 @@ erpnext.utils.RelationshipMap = class RelationshipMap {
 		this.setup_pan_and_zoom();
 		this.setup_highlight();
 		this.setup_navigation();
+		this.setup_resize();
+	}
 
-		// sizes can only be measured once the dialog is visible
-		this.dialog.$wrapper.on("shown.bs.modal", () => this.show_origin());
-		this.dialog.$wrapper.on("hidden.bs.modal", () => this.dialog.$wrapper.remove());
-		this.dialog.show();
+	// Per doctype, as some show their connections above the fields instead of in a tab.
+	get_storage_key() {
+		return `relationship-map-view:${this.frm.doctype}`;
+	}
+
+	set_view(view) {
+		this.view = view;
+		const is_map = view === "map";
+		this.$wrapper.find(".relationship-map-only").toggleClass("hidden", !is_map);
+		this.$notice.toggleClass("hidden", !is_map);
+		this.$list.toggleClass("hidden", is_map);
+		this.$wrapper.find("[data-view]").each((_, button) => {
+			const is_active = button.dataset.view === view;
+			$(button).toggleClass("active", is_active).attr("aria-pressed", is_active);
+		});
+	}
+
+	// Called whenever the form is refreshed, also for another document of the same doctype.
+	refresh() {
+		if (this.name !== this.frm.docname) {
+			this.name = this.frm.docname;
+			this.request = null;
+			this.map = null;
+			this.$canvas.empty();
+			this.$notice.text("");
+		}
+		this.is_stale = true;
+		this.load_if_visible();
+	}
+
+	load_if_visible() {
+		if (this.is_stale && this.$viewport.get(0).clientWidth) this.load();
+	}
+
+	// Sizes can only be measured once the map is visible, which its tab might not be.
+	setup_resize() {
+		let width = 0;
+		new ResizeObserver(() => {
+			const { clientWidth } = this.$viewport.get(0);
+			if (clientWidth === width) return;
+			width = clientWidth;
+			if (!width) return;
+			if (this.is_stale) this.load();
+			else this.show_origin();
+		}).observe(this.$viewport.get(0));
+	}
+
+	get_view_button(view, icon, label) {
+		return `<button type="button" class="btn btn-default btn-sm" data-view="${view}">
+			${frappe.utils.icon(icon, "sm")} ${label}</button>`;
 	}
 
 	get_zoom_button(action, icon, label) {
@@ -137,6 +191,7 @@ erpnext.utils.RelationshipMap = class RelationshipMap {
 	async load() {
 		// a slow response must not overwrite the one for a later toggle
 		const request = (this.request = {});
+		this.is_stale = false;
 		this.$notice.text(__("Loading..."));
 
 		let map;
@@ -145,7 +200,7 @@ erpnext.utils.RelationshipMap = class RelationshipMap {
 				method: "erpnext.controllers.relationship_map.get_relationship_map",
 				type: "GET",
 				args: {
-					doctype: this.doctype,
+					doctype: this.frm.doctype,
 					name: this.name,
 					include_cancelled: this.$show_cancelled.prop("checked") ? 1 : 0,
 				},
@@ -287,17 +342,19 @@ erpnext.utils.RelationshipMap = class RelationshipMap {
 	// --- markup ---
 
 	get_links_html() {
+		// forms of other doctypes stay in the page, each with its own map
+		const marker = `relationship-map-arrow-${frappe.scrub(this.frm.doctype, "-")}`;
 		const paths = this.map.links
 			.map(
 				([source, target]) =>
 					`<path d="${this.get_link_path(source, target)}" data-source="${source}"
-						data-target="${target}" marker-end="url(#relationship-map-arrow)"></path>`
+						data-target="${target}" marker-end="url(#${marker})"></path>`
 			)
 			.join("");
 		return `
 			<svg class="relationship-map-links" style="left: 0;" width="${this.width}" height="${this.height}" aria-hidden="true">
 				<defs>
-					<marker id="relationship-map-arrow" viewBox="0 0 8 8" refX="8" refY="4"
+					<marker id="${marker}" viewBox="0 0 8 8" refX="8" refY="4"
 						markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto">
 						<path d="M0,0 L8,4 L0,8 z"></path>
 					</marker>
@@ -352,7 +409,6 @@ erpnext.utils.RelationshipMap = class RelationshipMap {
 			e.preventDefault();
 
 			const { index, column } = e.currentTarget.dataset;
-			this.dialog.hide();
 			if (index !== undefined) {
 				const doc = this.map.documents[index];
 				frappe.set_route("Form", doc.doctype, doc.name);
@@ -404,7 +460,8 @@ erpnext.utils.RelationshipMap = class RelationshipMap {
 		viewport.addEventListener(
 			"click",
 			(e) => {
-				if (!dragged) return;
+				// clicks from the keyboard have no detail, and never end a drag
+				if (!dragged || !e.detail) return;
 				e.preventDefault();
 				e.stopPropagation();
 			},
@@ -414,13 +471,25 @@ erpnext.utils.RelationshipMap = class RelationshipMap {
 		viewport.addEventListener(
 			"wheel",
 			(e) => {
-				e.preventDefault();
+				if (!this.map) return;
 				// trackpad pinches are reported as ctrl + wheel
 				if (e.ctrlKey || e.metaKey) {
+					e.preventDefault();
 					const { left, top } = viewport.getBoundingClientRect();
 					this.zoom_by(Math.exp(-e.deltaY / 200), e.clientX - left, e.clientY - top);
+				} else if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+					e.preventDefault();
+					this.move_to(this.x - e.deltaX, this.y);
 				} else {
-					this.move_to(this.x - e.deltaX, this.y - e.deltaY);
+					// scroll the page once the end of the map is reached
+					const bottom = viewport.clientHeight - this.height * this.zoom;
+					const y =
+						e.deltaY > 0
+							? Math.max(this.y - e.deltaY, Math.min(bottom, this.y))
+							: Math.min(this.y - e.deltaY, Math.max(0, this.y));
+					if (y === this.y) return;
+					e.preventDefault();
+					this.move_to(this.x, y);
 				}
 			},
 			{ passive: false }
@@ -435,19 +504,21 @@ erpnext.utils.RelationshipMap = class RelationshipMap {
 	}
 
 	fit() {
-		const { clientWidth, clientHeight } = this.$viewport.get(0);
+		const { clientWidth } = this.$viewport.get(0);
 		if (!this.map || !clientWidth) return;
 
 		this.zoom = Math.max(this.get_fitting_zoom(), MIN_ZOOM);
+		this.set_viewport_height();
 		this.move_to(Math.max((clientWidth - this.width * this.zoom) / 2, 0), 0);
 	}
 
-	// The whole map if that is readable, otherwise the part around the document it was opened from.
+	// The whole map if that is readable, otherwise the part around the document of the form.
 	show_origin() {
 		this.fit();
 		if (!this.map || !this.zoom || this.zoom >= READABLE_ZOOM) return;
 
 		this.zoom = READABLE_ZOOM;
+		this.set_viewport_height();
 		const { clientWidth } = this.$viewport.get(0);
 		const { left } = this.positions[this.map.origin];
 		const centered = clientWidth / 2 - (left + CARD_WIDTH / 2) * this.zoom;
@@ -456,8 +527,17 @@ erpnext.utils.RelationshipMap = class RelationshipMap {
 	}
 
 	get_fitting_zoom() {
-		const { clientWidth, clientHeight } = this.$viewport.get(0);
-		return Math.min(clientWidth / this.width, clientHeight / this.height, 1);
+		const { clientWidth } = this.$viewport.get(0);
+		return Math.min(clientWidth / this.width, this.get_max_height() / this.height, 1);
+	}
+
+	get_max_height() {
+		return Math.max(window.innerHeight * MAX_HEIGHT_RATIO, MIN_HEIGHT);
+	}
+
+	set_viewport_height() {
+		const height = Math.max(this.height * this.zoom, MIN_HEIGHT);
+		this.$viewport.height(Math.ceil(Math.min(height, this.get_max_height())));
 	}
 
 	// Zooms around the given point of the viewport, or its center.
@@ -496,6 +576,8 @@ erpnext.utils.RelationshipMap = class RelationshipMap {
 		const { clientWidth, clientHeight } = this.$viewport.get(0);
 		this.x = Math.min(Math.max(x, margin - this.width * this.zoom), clientWidth - margin);
 		this.y = Math.min(Math.max(y, margin - this.height * this.zoom), clientHeight - margin);
+		// let swipes scroll the page, unless they are needed to reach the rest of the map
+		this.$viewport.toggleClass("is-taller", this.height * this.zoom > clientHeight + 1);
 		this.$canvas.css("transform", `translate(${this.x}px, ${this.y}px) scale(${this.zoom})`);
 	}
 };
@@ -509,11 +591,8 @@ for (const doctype of Object.keys(STAGE_ICONS)) {
 	frappe.ui.form.on(doctype, {
 		refresh(frm) {
 			if (frm.is_new()) return;
-			frm.add_custom_button(
-				__("Relationship Map"),
-				() => new erpnext.utils.RelationshipMap({ doctype: frm.doctype, name: frm.docname }),
-				__("View")
-			);
+			frm.relationship_map ??= new erpnext.utils.RelationshipMap(frm);
+			frm.relationship_map.refresh();
 		},
 	});
 }

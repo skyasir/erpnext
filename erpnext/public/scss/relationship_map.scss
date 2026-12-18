@@ -1,13 +1,8 @@
-@media (min-width: 992px) {
-	.relationship-map-dialog .modal-dialog {
-		max-width: min(1600px, 95vw);
-	}
-}
-
 .relationship-map-toolbar {
 	display: flex;
 	align-items: center;
-	gap: var(--margin-md);
+	flex-wrap: wrap;
+	gap: var(--margin-sm) var(--margin-md);
 	margin-bottom: var(--margin-sm);
 }
 
@@ -24,14 +19,19 @@
 
 .relationship-map-viewport {
 	position: relative;
-	height: 65vh;
+	min-height: 260px;
+	margin-bottom: var(--margin-md);
 	overflow: hidden;
 	cursor: grab;
-	touch-action: none;
+	touch-action: pan-y;
 	user-select: none;
 	background-color: var(--subtle-fg);
 	border: 1px solid var(--border-color);
 	border-radius: var(--border-radius-md);
+
+	&.is-taller {
+		touch-action: none;
+	}
 
 	&:active {
 		cursor: grabbing;
